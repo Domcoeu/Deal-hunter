@@ -1,30 +1,66 @@
-# Add RSS/Atom URLs only where the provider permits automated feed access.
-# Bazoš officially documents RSS channels in its Help section. Start with its general feed.
+# Deal Hunter v3 configuration.
+# Bazoš provides RSS channels; these are the two country-level RSS endpoints.
+# Currency defaults are inferred from the country site only when the title has a bare ": 80" price.
 feeds:
-  - name: "Bazos SK RSS"
+  - name: "Bazoš Slovakia"
     url: "https://www.bazos.sk/rss.php"
+    default_currency: "EUR"
+    enabled: true
+  - name: "Bazoš Czechia"
+    url: "https://www.bazos.cz/rss.php"
+    default_currency: "CZK"
+    enabled: true
 
-# Conservative starter categories. Reference prices are rough EUR screening thresholds,
-# not live market valuations. Update them using completed-sale evidence where available.
+# Categories are broad on purpose; item-to-item similarity narrows comparisons.
 categories:
-  cameras: ["fotoaparat", "fotoaparát", "sony alpha", "canon eos", "nikon", "fuji"]
-  headphones: ["sluchadla", "slúchadlá", "headphones", "airpods", "sony wh"]
-  laptops: ["notebook", "laptop", "thinkpad", "macbook"]
+  smartphones: ["iphone", "samsung galaxy", "xiaomi", "google pixel", "oneplus", "mobil", "mobilny telefon", "mobilní telefon"]
+  tablets: ["ipad", "tablet", "galaxy tab"]
+  laptops: ["notebook", "laptop", "thinkpad", "macbook", "zenbook", "elitebook"]
+  computers: ["pc zostava", "herný pc", "herni pc", "desktop", "graficka karta", "grafická karta", "rtx", "radeon"]
+  cameras: ["fotoaparat", "fotoaparát", "sony alpha", "canon eos", "nikon", "fujifilm", "gopro"]
+  lenses: ["objektiv", "objektív", "lens", "sigma art", "tamron"]
+  audio: ["sluchadla", "slúchadlá", "headphones", "airpods", "reproduktory", "amplifier", "zosilnovac", "zosilňovač"]
   monitors: ["monitor", "displej"]
-  power_tools: ["aku vrtacka", "aku vŕtačka", "makita", "dewalt", "bosch professional"]
-  gaming: ["ps5", "playstation 5", "xbox series", "nintendo switch"]
-  bicycles: ["bicykel", "bike", "mtb", "gravel"]
+  gaming: ["playstation", "ps5", "ps4", "xbox", "nintendo switch", "steam deck"]
+  power_tools: ["makita", "dewalt", "bosch professional", "aku vrtacka", "aku vŕtačka", "milwaukee"]
+  bicycles: ["bicykel", "kolo", "mtb", "gravel", "trek", "specialized", "cube"]
+  appliances: ["pracka", "pračka", "susicka", "sušička", "umývačka", "umyvacka", "chladnicka", "chladnička"]
+  car_parts: ["spojkova sada", "spojková sada", "turbo", "prevodovka", "alternator", "alternátor", "svetlo", "nárazník", "naraznik"]
+  instruments: ["gitara", "kytara", "synth", "keyboard", "klavesy", "klávesy", "bicie", "bicí"]
+  collectibles: ["lego", "pokemon", "pokémon", "retro", "vinyl", "mince", "známky", "znamky"]
+  sports_outdoor: ["lyze", "lyže", "snowboard", "bezecky", "běžecký", "stan", "camping", "fitness"]
+  premium_clothing: ["arcteryx", "arc'teryx", "patagonia", "stone island", "north face", "moncler", "cp company"]
   other: []
 
-reference_prices_eur:
-  cameras: 300
-  headphones: 100
-  laptops: 400
-  monitors: 150
-  power_tools: 180
-  gaming: 300
-  bicycles: 350
+settings:
+  # CZK conversion is a rough fallback. Change it occasionally or replace with a live FX source later.
+  czk_per_eur: 25.0
+  comparison_window_days: 90
+  alert_listing_age_days: 21
+  minimum_comparables: 3
+  min_title_similarity: 0.42
+  minimum_discount_percent: 25
+  minimum_deal_score: 60
+  max_alerts_per_run: 5
+  shop_min_discount_percent: 15
+  shop_min_price_eur: 15
+  shop_max_alerts_per_run: 5
 
-czk_per_eur: 25.0
-min_deal_score: 55
-max_alerts_per_run: 10
+
+# Public promotion landing pages. Fetched once per scheduled run (about every 3 hours).
+# Only public pages are read; no login, API scraping, CAPTCHA or anti-bot bypass.
+# The parser prefers Schema.org Product/Offer data and uses conservative HTML card fallback.
+shop_pages:
+  - name: "Alza SK — Cenové bomby"
+    url: "https://www.alza.sk/vypredaj-akcia-zlava/e0.html"
+    currency: "EUR"
+    enabled: true
+  - name: "NAY SK — Naj zľavy"
+    url: "https://www.nay.sk/nay-zlavy-2"
+    currency: "EUR"
+    enabled: true
+  - name: "Planeo CZ — Akce"
+    url: "https://www.planeo.cz/akce"
+    currency: "CZK"
+    enabled: true
+
