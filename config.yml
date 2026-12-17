@@ -1,0 +1,32 @@
+# Add only feeds you are permitted to use (RSS/Atom or explicitly authorised APIs).
+# Keep each feed URL public and stable. Do not put passwords or tokens here.
+feeds:
+  # - name: "My authorised feed"
+  #   url: "https://example.com/feed.xml"
+
+categories:
+  headphones:
+    keywords: ["sony wh-1000xm", "bose quietcomfort", "sennheiser momentum"]
+    reference_price:
+      EUR: 250
+      CZK: 6200
+  camera:
+    keywords: ["sony alpha", "canon eos", "nikon z", "fujifilm x-", "lumix"]
+    reference_price:
+      EUR: 500
+      CZK: 12500
+  laptop:
+    keywords: ["thinkpad", "macbook", "dell latitude", "hp elitebook"]
+    reference_price:
+      EUR: 600
+      CZK: 15000
+  power_tools:
+    keywords: ["makita", "dewalt", "bosch professional", "milwaukee"]
+    reference_price:
+      EUR: 250
+      CZK: 6200
+  gaming:
+    keywords: ["playstation 5", "ps5", "xbox series x", "nintendo switch"]
+    reference_price:
+      EUR: 350
+      CZK: 8700
