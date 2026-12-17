@@ -1,32 +1,30 @@
-# Add only feeds you are permitted to use (RSS/Atom or explicitly authorised APIs).
-# Keep each feed URL public and stable. Do not put passwords or tokens here.
+# Add RSS/Atom URLs only where the provider permits automated feed access.
+# Bazoš officially documents RSS channels in its Help section. Start with its general feed.
 feeds:
-  # - name: "My authorised feed"
-  #   url: "https://example.com/feed.xml"
+  - name: "Bazos SK RSS"
+    url: "https://www.bazos.sk/rss.php"
 
+# Conservative starter categories. Reference prices are rough EUR screening thresholds,
+# not live market valuations. Update them using completed-sale evidence where available.
 categories:
-  headphones:
-    keywords: ["sony wh-1000xm", "bose quietcomfort", "sennheiser momentum"]
-    reference_price:
-      EUR: 250
-      CZK: 6200
-  camera:
-    keywords: ["sony alpha", "canon eos", "nikon z", "fujifilm x-", "lumix"]
-    reference_price:
-      EUR: 500
-      CZK: 12500
-  laptop:
-    keywords: ["thinkpad", "macbook", "dell latitude", "hp elitebook"]
-    reference_price:
-      EUR: 600
-      CZK: 15000
-  power_tools:
-    keywords: ["makita", "dewalt", "bosch professional", "milwaukee"]
-    reference_price:
-      EUR: 250
-      CZK: 6200
-  gaming:
-    keywords: ["playstation 5", "ps5", "xbox series x", "nintendo switch"]
-    reference_price:
-      EUR: 350
-      CZK: 8700
+  cameras: ["fotoaparat", "fotoaparát", "sony alpha", "canon eos", "nikon", "fuji"]
+  headphones: ["sluchadla", "slúchadlá", "headphones", "airpods", "sony wh"]
+  laptops: ["notebook", "laptop", "thinkpad", "macbook"]
+  monitors: ["monitor", "displej"]
+  power_tools: ["aku vrtacka", "aku vŕtačka", "makita", "dewalt", "bosch professional"]
+  gaming: ["ps5", "playstation 5", "xbox series", "nintendo switch"]
+  bicycles: ["bicykel", "bike", "mtb", "gravel"]
+  other: []
+
+reference_prices_eur:
+  cameras: 300
+  headphones: 100
+  laptops: 400
+  monitors: 150
+  power_tools: 180
+  gaming: 300
+  bicycles: 350
+
+czk_per_eur: 25.0
+min_deal_score: 55
+max_alerts_per_run: 10

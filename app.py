@@ -1,173 +1,148 @@
 import os, re, sqlite3, hashlib, logging
 from datetime import datetime, timezone
 from urllib.parse import urlparse
-import requests
-import feedparser
-import yaml
+import feedparser, requests, yaml
 
-DB_PATH = os.getenv("DB_PATH", "deals.sqlite3")
-CONFIG_PATH = os.getenv("CONFIG_PATH", "config.yml")
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
-MIN_DISCOUNT = float(os.getenv("MIN_DISCOUNT_PERCENT", "35"))
-MAX_ALERTS = int(os.getenv("MAX_ALERTS_PER_RUN", "10"))
-
+DB = "deals.sqlite3"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-
-PRICE_RE = re.compile(r'(?<!\w)(€\s*)?(\d[\d\s.,]{0,10})\s*(€|eur|czk|kč)?(?!\w)', re.I)
 
 def parse_price(text):
     if not text:
         return None, None
-    m = PRICE_RE.search(text.replace("\xa0", " "))
-    if not m:
-        return None, None
-    currency_token = (m.group(1) or m.group(3) or "").strip().lower()
-    if not currency_token:
-        return None, None
-    raw = re.sub(r"\s+", "", m.group(2))
-    # For common formats: 1 299, 1.299, 1299, 1299,50
-    if "," in raw and raw.rfind(",") > raw.rfind("."):
-        raw = raw.replace(".", "").replace(",", ".")
-    elif raw.count(".") > 1:
-        raw = raw.replace(".", "")
-    elif "." in raw and len(raw.rsplit(".", 1)[-1]) == 3:
-        raw = raw.replace(".", "")
-    try:
-        value = float(raw)
-    except ValueError:
-        return None, None
-    currency = "EUR" if currency_token in ("€", "eur") else "CZK"
-    return value, currency
-
-def normalize_item(entry, source_name):
-    title = (getattr(entry, "title", "") or "").strip()
-    summary = re.sub(r"<[^>]+>", " ", getattr(entry, "summary", "") or "")
-    link = getattr(entry, "link", "") or ""
-    text = f"{title} {summary}"
-    price, currency = parse_price(text)
-    uid = getattr(entry, "id", "") or link or hashlib.sha256(text.encode()).hexdigest()
-    published = getattr(entry, "published", "") or getattr(entry, "updated", "") or ""
-    return {
-        "uid": hashlib.sha256(uid.encode()).hexdigest(),
-        "title": title[:300],
-        "summary": re.sub(r"\s+", " ", summary).strip()[:1000],
-        "link": link,
-        "price": price,
-        "currency": currency,
-        "source": source_name,
-        "published": published,
-        "raw": text[:2000],
-    }
-
-def classify(item, categories):
-    haystack = (item["title"] + " " + item["summary"]).lower()
-    for category, rule in categories.items():
-        keywords = [str(x).lower() for x in rule.get("keywords", [])]
-        if keywords and any(k in haystack for k in keywords):
-            return category, rule
+    s = str(text).replace("\xa0", " ")
+    patterns = [
+        (r"(\d[\d\s.,]*)\s*(€|eur)\b", "EUR"),
+        (r"(€|eur)\s*(\d[\d\s.,]*)", "EUR"),
+        (r"(\d[\d\s.,]*)\s*(kč|czk)\b", "CZK"),
+        (r"(kč|czk)\s*(\d[\d\s.,]*)", "CZK"),
+    ]
+    for pat, cur in patterns:
+        m = re.search(pat, s, re.I)
+        if m:
+            raw = m.group(1) if m.lastindex == 1 else m.group(2)
+            raw = re.sub(r"\s", "", raw)
+            # Treat a single comma/dot followed by 1-2 digits as decimals; otherwise thousands.
+            if re.search(r"[,.]\d{1,2}$", raw):
+                raw = raw.replace(".", "").replace(",", ".")
+            else:
+                raw = raw.replace(".", "").replace(",", "")
+            try:
+                return float(raw), cur
+            except ValueError:
+                pass
     return None, None
 
-def init_db(conn):
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS listings (
-            uid TEXT PRIMARY KEY, title TEXT, link TEXT, price REAL,
-            currency TEXT, source TEXT, category TEXT, reference_price REAL,
-            discount REAL, first_seen TEXT, published TEXT, alerted INTEGER DEFAULT 0
-        )
-    """)
-    conn.commit()
+def load_config():
+    with open("config.yml", encoding="utf-8") as f:
+        cfg = yaml.safe_load(f) or {}
+    cfg["feeds"] = cfg.get("feeds") or []
+    cfg["categories"] = cfg.get("categories") or {}
+    cfg["reference_prices_eur"] = cfg.get("reference_prices_eur") or {}
+    return cfg
 
-def send_telegram(message):
-    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-        logging.warning("Telegram not configured; printing alert instead.")
-        print("\n" + message + "\n")
+def eur_amount(price, currency, rate):
+    if price is None: return None
+    return price if currency == "EUR" else price / rate if currency == "CZK" else None
+
+def category_for(text, categories):
+    low = text.lower()
+    for category, words in categories.items():
+        if any(str(w).lower() in low for w in (words or [])):
+            return category
+    return "other"
+
+def score_deal(price_eur, reference, title):
+    if not price_eur or not reference or reference <= 0:
+        return 0, None
+    discount = (reference - price_eur) / reference * 100
+    # Conservative confidence penalty for generic titles / ambiguous listing.
+    confidence = 1.0 if len(title.split()) >= 3 else 0.75
+    score = max(0, min(100, round(discount * confidence)))
+    return score, discount
+
+def telegram_send(text):
+    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    chat_id = os.getenv("TELEGRAM_CHAT_ID")
+    if not token or not chat_id:
+        logging.warning("Telegram secrets are not configured; skipping message.")
         return False
-    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-    response = requests.post(url, json={
-        "chat_id": TELEGRAM_CHAT_ID,
-        "text": message,
-        "disable_web_page_preview": False,
-    }, timeout=20)
-    response.raise_for_status()
+    r = requests.post(
+        f"https://api.telegram.org/bot{token}/sendMessage",
+        data={"chat_id": chat_id, "text": text, "disable_web_page_preview": False},
+        timeout=20,
+    )
+    r.raise_for_status()
+    data = r.json()
+    if not data.get("ok"):
+        raise RuntimeError(f"Telegram API error: {data}")
     return True
 
-def format_alert(item, category, reference, discount):
-    price = f'{item["price"]:.2f} {item["currency"]}' if item["price"] is not None else "cena nezistená"
-    ref = f'{reference:.2f} {item["currency"]}' if reference is not None else "bez referenčnej ceny"
-    return (
-        f"💎 MOŽNÝ DEAL – {discount:.0f}% pod referenciou\n\n"
-        f"{item['title']}\n"
-        f"Kategória: {category}\n"
-        f"Cena v inzeráte: {price}\n"
-        f"Referenčná cena: {ref}\n"
-        f"Zdroj: {item['source']}\n"
-        f"Poznámka: automatický odhad, stav a pravosť treba overiť.\n"
-        f"{item['link']}"
-    )
+def ensure_db(conn):
+    conn.execute("""CREATE TABLE IF NOT EXISTS seen (
+        listing_id TEXT PRIMARY KEY, title TEXT, url TEXT, price REAL,
+        currency TEXT, first_seen TEXT, score INTEGER
+    )""")
+    conn.commit()
 
 def main():
-    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-        config = yaml.safe_load(f) or {}
-    categories = config.get("categories", {})
-    feeds = config.get("feeds") or []
-    conn = sqlite3.connect(DB_PATH)
-    init_db(conn)
-    candidates = []
-
+    cfg = load_config()
+    feeds = cfg["feeds"]
+    if not feeds:
+        logging.warning("No feeds configured. Add permitted RSS/Atom URLs to config.yml.")
+        logging.info("Configuration and Telegram credentials loaded; no listings scanned.")
+        return
+    rate = float(cfg.get("czk_per_eur", 25.0))
+    min_score = int(cfg.get("min_deal_score", 55))
+    max_alerts = int(os.getenv("MAX_ALERTS_PER_RUN", cfg.get("max_alerts_per_run", 10)))
+    refs = cfg["reference_prices_eur"]
+    categories = cfg["categories"]
+    conn = sqlite3.connect(DB)
+    ensure_db(conn)
+    alerts = 0
     for feed_cfg in feeds:
-        feed_url = feed_cfg.get("url", "").strip()
+        if isinstance(feed_cfg, str):
+            feed_url, source = feed_cfg, urlparse(feed_cfg).netloc
+        else:
+            feed_url = feed_cfg.get("url")
+            source = feed_cfg.get("name") or urlparse(feed_url or "").netloc
         if not feed_url:
             continue
-        name = feed_cfg.get("name") or urlparse(feed_url).netloc
-        try:
-            parsed = feedparser.parse(feed_url)
-            if parsed.bozo and not parsed.entries:
-                logging.warning("Feed error %s: %s", name, parsed.bozo_exception)
+        logging.info("Reading feed: %s (%s)", source, feed_url)
+        parsed = feedparser.parse(feed_url)
+        if parsed.bozo and not parsed.entries:
+            logging.warning("Feed could not be parsed: %s", source)
+            continue
+        for entry in parsed.entries:
+            title = entry.get("title", "Untitled").strip()
+            summary = re.sub(r"<[^>]+>", " ", entry.get("summary", ""))
+            url = entry.get("link", "")
+            content = f"{title} {summary}"
+            price, currency = parse_price(content)
+            if price is None:
                 continue
-            for entry in parsed.entries:
-                item = normalize_item(entry, name)
-                if not item["title"] or not item["link"]:
-                    continue
-                category, rule = classify(item, categories)
-                reference = None
-                discount = None
-                if rule and item["price"] is not None:
-                    currency = item["currency"]
-                    reference = (rule.get("reference_price", {}) or {}).get(currency)
-                    if reference and reference > 0 and item["price"] > 0:
-                        discount = (1 - item["price"] / float(reference)) * 100
-                exists = conn.execute("SELECT 1 FROM listings WHERE uid=?", (item["uid"],)).fetchone()
-                if exists:
-                    continue
-                conn.execute("""
-                    INSERT INTO listings(uid,title,link,price,currency,source,category,reference_price,discount,first_seen,published)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?)
-                """, (
-                    item["uid"], item["title"], item["link"], item["price"], item["currency"],
-                    item["source"], category, reference, discount,
-                    datetime.now(timezone.utc).isoformat(), item["published"]
-                ))
-                if discount is not None and discount >= MIN_DISCOUNT:
-                    candidates.append((item, category, reference, discount))
-            conn.commit()
-        except Exception as exc:
-            logging.exception("Could not read feed %s: %s", name, exc)
-
-    candidates.sort(key=lambda x: x[3], reverse=True)
-    sent = 0
-    for item, category, reference, discount in candidates:
-        if sent >= MAX_ALERTS:
-            break
-        try:
-            send_telegram(format_alert(item, category, reference, discount))
-            conn.execute("UPDATE listings SET alerted=1 WHERE uid=?", (item["uid"],))
-            conn.commit()
-            sent += 1
-        except Exception:
-            logging.exception("Telegram alert failed for %s", item["link"])
-    logging.info("Done. New qualifying offers: %d; alerts sent: %d", len(candidates), sent)
+            category = category_for(content, categories)
+            price_eur = eur_amount(price, currency, rate)
+            reference = refs.get(category)
+            score, discount = score_deal(price_eur, reference, title)
+            identity = entry.get("id") or url or f"{title}|{price}|{source}"
+            listing_id = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+            try:
+                conn.execute("INSERT INTO seen VALUES (?,?,?,?,?,?,?)",
+                    (listing_id, title, url, price, currency, datetime.now(timezone.utc).isoformat(), score))
+                conn.commit()
+            except sqlite3.IntegrityError:
+                continue
+            if score >= min_score and alerts < max_alerts:
+                msg = (f"🔥 DEAL HUNTER — {score}/100\n{title}\n"
+                       f"Cena: {price:g} {currency}\n"
+                       f"Referenčná cena (orientačná): €{reference:.0f}\n"
+                       f"Odhadovaná zľava: {discount:.0f}%\n"
+                       f"Zdroj: {source}\n{url}\n\n"
+                       "Pozor: cenu a stav si over u predajcu; odhad nie je garantovaná trhová hodnota.")
+                telegram_send(msg)
+                alerts += 1
     conn.close()
+    logging.info("Finished. New alerts sent: %d", alerts)
 
 if __name__ == "__main__":
     main()

@@ -1,60 +1,21 @@
-# Deal Hunter AI – starter MVP
+# Deal Hunter AI v2 (free starter)
 
-Bezplatný, rozšíriteľný monitor ponúk s Telegram upozorneniami. Táto prvá verzia je **pravidlový skener**, nie plnohodnotný AI model: číta RSS/Atom feedy, hľadá cenu, priradí kategóriu podľa kľúčových slov, porovná ju s referenčnou cenou v `config.yml`, ukladá už videné inzeráty do SQLite a upozorní na nové ponuky s nastavenou zľavou.
+This version is a transparent rule-based screening tool, not an LLM-powered AI. It reads configured RSS/Atom feeds, extracts prices, applies category reference thresholds, deduplicates listings in SQLite, and sends Telegram alerts.
 
-## Dôležité limity
+## Setup
+1. Keep the repository secrets `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`.
+2. Commit these files at the repository root, preserving `.github/workflows/deal-hunter.yml`.
+3. Edit `config.yml` to add only feeds that the source explicitly permits.
+4. Run Actions → Deal Hunter → Run workflow.
 
-- Program nevie automaticky prehľadať „všetky inzeráty na internete“. Potrebuje konkrétne povolené RSS/Atom feedy alebo autorizované API.
-- Bazoš povoľuje priame API napojenie len so súhlasom prevádzkovateľa. Vinted zakazuje neautorizované boty, scraping a crawlovanie. Tento projekt tieto obmedzenia neobchádza.
-- RSS feedy nie sú jednotné: niektoré neobsahujú cenu v texte, a preto sa inzerát nezaradí do cenového hodnotenia.
-- Referenčné ceny v `config.yml` sú len počiatočné orientačné hodnoty. Pred reálnym použitím ich treba nastaviť podľa konkrétnych modelov a trhu.
-- Bezplatný režim nepoužíva platené AI API. Prvá verzia robí transparentné pravidlové skórovanie; AI klasifikátor môžeme pridať neskôr, ak bude dostupný bezplatný model alebo lokálne LLM.
+## Important limitations
+- Bazoš documents RSS channels in its Help page. This starter uses the general RSS URL as an initial source; verify that it returns entries in your environment.
+- Bazoš says direct API use requires its consent. Do not use unofficial API access.
+- Aukro Public API requires OAuth credentials and an API key obtained through its support.
+- Do not scrape Vinted or bypass anti-bot controls; use only authorised access.
+- Price thresholds are rough screening values, not verified market values or completed-sale prices.
+- The scanner only alerts for listings with an extracted price and a matching category threshold. Unknown products need a later semantic valuation layer and trusted price evidence.
+- GitHub Actions scheduled runs are not guaranteed to start at the exact minute.
 
-## Spustenie lokálne
-
-1. Nainštaluj Python 3.11+.
-2. V priečinku projektu spusti `pip install -r requirements.txt`.
-3. Skopíruj `.env.example` do `.env` a nastav Telegram údaje (lokálne ich môžeš exportovať ako premenné prostredia).
-4. Pridaj povolené RSS/Atom feedy do `config.yml`.
-5. Uprav kategórie a referenčné ceny.
-6. Spusti `python app.py`.
-
-## Telegram bot
-
-1. V Telegrame otvor `@BotFather`, vytvor bota cez `/newbot`.
-2. Skopíruj bot token. Nikdy ho nevkladaj do GitHub repozitára ani do `config.yml`.
-3. Otvor chat s novým botom a pošli mu `/start`.
-4. Zisti svoje chat ID cez dôveryhodný Telegram bot/API spôsob; token a chat ID ulož ako GitHub repository secrets:
-   - `TELEGRAM_BOT_TOKEN`
-   - `TELEGRAM_CHAT_ID`
-
-## Bezplatný cloud cez GitHub Actions
-
-1. Vytvor nový GitHub repository (ideálne private).
-2. Nahraj celý obsah projektu.
-3. V Settings → Secrets and variables → Actions pridaj obe secrets vyššie.
-4. V Actions povoľ workflow `Deal Hunter`.
-5. Spusť ho ručne cez `Run workflow`; potom sa bude spúšťať podľa cron plánu približne každé 3 hodiny.
-
-GitHub plánované workflowy nemusia začať presne v minúte uvedenej v cron a môžu byť oneskorené. Bezplatné limity a pravidlá GitHub Actions sa môžu meniť.
-
-## Ako pridávať zdroje
-
-Do `config.yml` pridávaj len:
-- verejné RSS/Atom feedy, ktoré zdroj povoľuje používať, alebo
-- API, ku ktorému máš platné oprávnenie (API konektor bude treba doprogramovať podľa jeho dokumentácie).
-
-Nevkladaj prihlasovacie údaje do feed URL. Neobchádzaj CAPTCHA, prihlasovanie, limity ani technické blokácie.
-
-## Čo bude nasledovať
-
-- presnejšie rozpoznávanie značiek/modelov a cien,
-- porovnanie s historickými cenami a ďalšími ponukami,
-- odhad celkových nákladov vrátane dopravy,
-- detekcia podozrivých inzerátov a falzifikátov,
-- webový dashboard,
-- samostatné legálne konektory pre jednotlivé slovenské a české zdroje.
-
-## Upozornenie
-
-Automatické skóre nie je potvrdenie, že ide o dobrú kúpu. Pred nákupom vždy over stav, funkčnosť, pravosť, predajcu, cenu dopravy a podmienky ochrany kupujúceho.
+## Telegram test
+The existing workflow can send deal alerts when qualifying listings are found. Keep the separately added Telegram test step only if you still want a connection test on every run; otherwise remove it after verifying the bot.
