@@ -143,7 +143,12 @@ def load_config(path: str = "config.yml") -> dict[str, Any]:
     config["settings"] = config.get("settings") or {}
     return config
 
-def ensure_database(connection: sqlite3.Connection) -> None:
+def ensure_database(connection: sqlite3.Connection, config: dict[str, Any] | None = None) -> None:
+    """
+    Create the current schema and safely migrate older Deal Hunter databases.
+    Existing rows are retained; missing columns are added in place before indexes
+    or queries reference them.
+    """
     connection.execute("""
         CREATE TABLE IF NOT EXISTS listings (
             listing_id TEXT PRIMARY KEY,
@@ -161,6 +166,132 @@ def ensure_database(connection: sqlite3.Connection) -> None:
             alerted_at TEXT
         )
     """)
+
+    # Old releases may already have a `listings` table with a smaller column set.
+    # SQLite's CREATE TABLE IF NOT EXISTS does not change that existing schema.
+    existing = {
+        row[1] for row in connection.execute("PRAGMA table_info(listings)").fetchall()
+    }
+    required_columns = {
+        "listing_id": "TEXT",
+        "title": "TEXT",
+        "description": "TEXT",
+        "source": "TEXT",
+        "url": "TEXT",
+        "price": "REAL",
+        "currency": "TEXT",
+        "price_eur": "REAL",
+        "category": "TEXT",
+        "tokens": "TEXT",
+        "published_at": "TEXT",
+        "seen_at": "TEXT",
+        "alerted_at": "TEXT",
+    }
+    for column, sql_type in required_columns.items():
+        if column not in existing:
+            connection.execute(f"ALTER TABLE listings ADD COLUMN {column} {sql_type}")
+
+    # Preserve useful legacy fields, where present, and assign stable IDs to rows
+    # that were created by older releases.
+    columns = {
+        row[1] for row in connection.execute("PRAGMA table_info(listings)").fetchall()
+    }
+    now = datetime.now(timezone.utc).isoformat()
+
+    if "name" in columns:
+        connection.execute(
+            "UPDATE listings SET title = COALESCE(NULLIF(title, ''), name)"
+        )
+    if "id" in columns:
+        connection.execute(
+            "UPDATE listings SET listing_id = COALESCE(NULLIF(listing_id, ''), CAST(id AS TEXT))"
+        )
+    if "guid" in columns:
+        connection.execute(
+            "UPDATE listings SET listing_id = COALESCE(NULLIF(listing_id, ''), CAST(guid AS TEXT))"
+        )
+    if "first_seen" in columns:
+        connection.execute(
+            "UPDATE listings SET seen_at = COALESCE(NULLIF(seen_at, ''), first_seen)"
+        )
+    if "created_at" in columns:
+        connection.execute(
+            "UPDATE listings SET seen_at = COALESCE(NULLIF(seen_at, ''), created_at)"
+        )
+
+    connection.execute(
+        "UPDATE listings SET title = COALESCE(NULLIF(title, ''), 'Legacy listing')"
+    )
+    connection.execute(
+        "UPDATE listings SET seen_at = COALESCE(NULLIF(seen_at, ''), ?)",
+        (now,),
+    )
+    connection.execute(
+        "UPDATE listings SET source = COALESCE(NULLIF(source, ''), 'Legacy database')"
+    )
+    connection.execute(
+        "UPDATE listings SET category = COALESCE(NULLIF(category, ''), 'other')"
+    )
+    connection.execute(
+        "UPDATE listings SET tokens = COALESCE(NULLIF(tokens, ''), '[]')"
+    )
+
+    # Fill EUR-normalised values for old rows where the stored currency is known.
+    settings = (config or {}).get("settings", {})
+    czk_rate = float(settings.get("czk_per_eur", 25.0))
+    connection.execute(
+        "UPDATE listings SET price_eur = price "
+        "WHERE price_eur IS NULL AND price IS NOT NULL AND UPPER(currency) = 'EUR'"
+    )
+    if czk_rate > 0:
+        connection.execute(
+            "UPDATE listings SET price_eur = price / ? "
+            "WHERE price_eur IS NULL AND price IS NOT NULL AND UPPER(currency) = 'CZK'",
+            (czk_rate,),
+        )
+
+    # Some earlier tables lack a primary/unique key for listing_id. Repair blanks
+    # and duplicates before adding a unique index.
+    rows = connection.execute(
+        "SELECT rowid, listing_id, url, title FROM listings ORDER BY rowid"
+    ).fetchall()
+    used_ids: set[str] = set()
+    for rowid, current_id, url, title in rows:
+        candidate = str(current_id or "").strip()
+        if not candidate or candidate in used_ids:
+            identity = str(url or title or f"legacy-row-{rowid}")
+            candidate = "legacy-" + hashlib.sha256(
+                f"{rowid}|{identity}".encode("utf-8")
+            ).hexdigest()
+            while candidate in used_ids:
+                candidate += "x"
+            connection.execute(
+                "UPDATE listings SET listing_id = ? WHERE rowid = ?",
+                (candidate, rowid),
+            )
+        used_ids.add(candidate)
+
+    # Existing rows may have `tokens` as NULL or malformed; rebuild title tokens
+    # for old records. Existing valid tokens remain intact.
+    rows = connection.execute(
+        "SELECT rowid, title, tokens FROM listings"
+    ).fetchall()
+    for rowid, title, tokens in rows:
+        try:
+            parsed_tokens = __import__("json").loads(tokens or "[]")
+            if not isinstance(parsed_tokens, list):
+                raise ValueError("tokens are not a list")
+        except Exception:
+            parsed_tokens = []
+        if not parsed_tokens:
+            connection.execute(
+                "UPDATE listings SET tokens = ? WHERE rowid = ?",
+                (json_dumps(tokenize_product(title or "")), rowid),
+            )
+
+    connection.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_listings_listing_id ON listings(listing_id)"
+    )
     connection.execute("CREATE INDEX IF NOT EXISTS idx_listings_category ON listings(category)")
     connection.execute("CREATE INDEX IF NOT EXISTS idx_listings_price ON listings(price_eur)")
     ensure_shop_schema(connection)
@@ -350,7 +481,7 @@ def run(config_path: str = "config.yml") -> int:
     feeds = [f for f in config["feeds"] if f.get("enabled", True)]
     settings = config["settings"]
     connection = sqlite3.connect(DB_PATH)
-    ensure_database(connection)
+    ensure_database(connection, config)
     total_new, scanned, alerts = 0, 0, 0
     feed_failures = []
 
