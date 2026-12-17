@@ -46,6 +46,12 @@ settings:
   shop_min_price_eur: 15
   shop_max_alerts_per_run: 5
 
+  # Local image AI (runs on GitHub runner; no paid AI API key needed).
+  vision_enabled: true
+  max_vision_analyses_per_run: 3
+  vision_timeout_seconds: 180
+  allowed_image_hosts: ["bazos.sk", "bazos.cz"]
+
 
 # Public promotion landing pages. Fetched once per scheduled run (about every 3 hours).
 # Only public pages are read; no login, API scraping, CAPTCHA or anti-bot bypass.

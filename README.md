@@ -60,3 +60,31 @@ In GitHub Actions logs, look for:
 `Shop page NAY SK — Naj zľavy: parsed ... offers`
 `Shop page Planeo CZ — Akce: parsed ... offers`
 A page can return zero structured offers without failing the workflow. If so, send the log lines and we can adjust the parser for that source.
+
+
+## Database migration in v3.1.1
+This update adds an in-place SQLite migration for older `listings` table schemas.
+It adds missing columns before indexes are created, preserves existing rows, repairs
+blank/duplicate IDs, and converts known EUR/CZK legacy prices to EUR. Do not delete
+`deals.sqlite3`; the migration is designed to keep it.
+
+
+## Deal Hunter v4 — visual AI and price history
+- Extracts the first HTTPS image URL from Bazoš RSS item descriptions.
+- Downloads only image links whose hosts are `bazos.sk` or `bazos.cz`; maximum image size 8 MB.
+- Resizes images and asks the local Ollama Moondream vision model to describe visible product type, cautious brand/model guess, visible wear/damage, and visible accessories.
+- Does not claim an item works or infer hidden faults/authenticity from a photo.
+- Stores visual results in SQLite and does not repeatedly analyse the same listing once completed.
+- Analyses up to 3 priced listing photos per scheduled run by default.
+- Builds a `price_history` database with one observation when a listing is first seen and a new observation when its asking price changes. These are advertised asking prices, not completed-sale prices.
+- Uses the AI brand/model guess only as a tentative matching key; it is not guaranteed to be correct.
+
+### Free local vision runtime
+The workflow runs quantized `moondream:1.8b-v2-q2_K` locally through Ollama on the GitHub runner. No additional AI API token or paid inference service is required. The model is approximately 1.5 GB. GitHub Actions caches the model under `~/.ollama/models` so later runs can reuse it. Model cache may be evicted under GitHub's 10 GB default repository cache limit or 7-day inactivity policy; if evicted, it is downloaded again.
+
+The standard `ubuntu-latest` runner for a public repository has 4 vCPU and 16 GB RAM, and standard public-repository runners are free under GitHub's published terms. Private repositories use included compute allowances instead. CPU inference is slower than GPU inference.
+
+If visual AI is not available during a run (for example, if the model download fails), the text and shop scanners still run and log the image-analysis failure. The system retries an image up to three times.
+
+### Enable / disable
+`settings.vision_enabled: true` enables image analysis. Set it to `false` in `config.yml` to disable vision. `max_vision_analyses_per_run` controls how many photos are examined each run.

@@ -18,6 +18,7 @@ import feedparser
 import requests
 import yaml
 from shop_watch import ensure_shop_schema, process_shop_pages
+from vision import analyze_image, extract_image_url
 
 DB_PATH = os.getenv("DEAL_HUNTER_DB", "deals.sqlite3")
 USER_AGENT = "DealHunter/3.0 (RSS reader; contact: repository owner)"
@@ -37,7 +38,9 @@ BAD_CONDITION_TERMS = {
     "nefunkcny", "nefunkčný", "nefunkcna", "nefunkčná", "pokazeny", "pokazený",
     "pokazena", "pokazená", "poskodeny", "poškodený", "poskodene", "poškozené",
     "na-diely", "na-díly", "na-opravu", "na-opravu", "defekt", "broken",
+    "crack", "cracked", "damaged",
 }
+MINOR_VISUAL_TERMS = {"scratch", "scratched", "dent", "dented", "scuff", "scuffed", "worn"}
 GOOD_CONDITION_TERMS = {
     "nepouzity", "nepoužitý", "nepouzita", "nepoužitá", "zabaleny", "zabalený",
     "nerozbaleny", "nerozbalený", "novy", "nový", "new", "sealed",
@@ -117,6 +120,40 @@ def classify(text: str, category_config: dict[str, list[str]]) -> str:
                 return category
     return "other"
 
+def model_key_from_text(value: str) -> str:
+    """Create a cautious normalized product/model key for price-history grouping."""
+    tokens = tokenize_product(value)
+    brands = {
+        "sony", "canon", "nikon", "fujifilm", "fuji", "apple", "iphone",
+        "samsung", "xiaomi", "oneplus", "google", "pixel", "gopro", "garmin",
+        "dji", "lenovo", "thinkpad", "dell", "hp", "asus", "acer", "msi",
+        "nintendo", "playstation", "xbox", "makita", "dewalt", "bosch",
+        "milwaukee", "dyson", "karcher", "philips", "lg", "logitech", "bose",
+    }
+    # Canonicalize common brand aliases so title and photo guesses can match.
+    if "apple" in tokens or "iphone" in tokens:
+        brand = "apple"
+        start = tokens.index("apple") if "apple" in tokens else tokens.index("iphone")
+    elif "fuji" in tokens or "fujifilm" in tokens:
+        brand = "fujifilm"
+        start = tokens.index("fuji") if "fuji" in tokens else tokens.index("fujifilm")
+    else:
+        brand = ""
+        start = -1
+        for index, token in enumerate(tokens):
+            if token in brands:
+                brand, start = token, index
+                break
+    if start >= 0:
+        tail = tokens[start + 1:]
+        model_codes = [token for token in tail if any(char.isdigit() for char in token)]
+        # Model numbers are stronger identifiers than family words such as "Alpha" or "EOS".
+        if model_codes:
+            return brand + "_" + "_".join(model_codes[:3])
+        return "_".join([brand] + tail[:4])
+    return "_".join(tokens[:4]) if len(tokens) >= 2 else ""
+
+
 def similarity(tokens_a: list[str], tokens_b: list[str]) -> float:
     a, b = set(tokens_a), set(tokens_b)
     if not a or not b:
@@ -163,7 +200,19 @@ def ensure_database(connection: sqlite3.Connection, config: dict[str, Any] | Non
             tokens TEXT,
             published_at TEXT,
             seen_at TEXT NOT NULL,
-            alerted_at TEXT
+            alerted_at TEXT,
+            photo_url TEXT,
+            model_key TEXT,
+            vision_item_type TEXT,
+            vision_brand_model TEXT,
+            vision_condition TEXT,
+            vision_damage TEXT,
+            vision_accessories TEXT,
+            vision_notes TEXT,
+            vision_confidence TEXT,
+            vision_model TEXT,
+            vision_analyzed_at TEXT,
+            vision_attempts INTEGER DEFAULT 0
         )
     """)
 
@@ -186,6 +235,18 @@ def ensure_database(connection: sqlite3.Connection, config: dict[str, Any] | Non
         "published_at": "TEXT",
         "seen_at": "TEXT",
         "alerted_at": "TEXT",
+        "photo_url": "TEXT",
+        "model_key": "TEXT",
+        "vision_item_type": "TEXT",
+        "vision_brand_model": "TEXT",
+        "vision_condition": "TEXT",
+        "vision_damage": "TEXT",
+        "vision_accessories": "TEXT",
+        "vision_notes": "TEXT",
+        "vision_confidence": "TEXT",
+        "vision_model": "TEXT",
+        "vision_analyzed_at": "TEXT",
+        "vision_attempts": "INTEGER DEFAULT 0",
     }
     for column, sql_type in required_columns.items():
         if column not in existing:
@@ -294,6 +355,38 @@ def ensure_database(connection: sqlite3.Connection, config: dict[str, Any] | Non
     )
     connection.execute("CREATE INDEX IF NOT EXISTS idx_listings_category ON listings(category)")
     connection.execute("CREATE INDEX IF NOT EXISTS idx_listings_price ON listings(price_eur)")
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS price_history (
+            history_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            listing_id TEXT NOT NULL,
+            product_key TEXT,
+            title TEXT NOT NULL,
+            source TEXT,
+            price REAL,
+            currency TEXT,
+            price_eur REAL,
+            observed_at TEXT NOT NULL
+        )
+    """)
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_price_history_product ON price_history(product_key, observed_at)")
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_price_history_listing ON price_history(listing_id, observed_at)")
+
+    # Backfill normalized model keys and initial price observations from the existing database.
+    legacy_rows = connection.execute(
+        "SELECT listing_id, title, source, price, currency, price_eur, seen_at, model_key "
+        "FROM listings WHERE price_eur IS NOT NULL"
+    ).fetchall()
+    for listing_id, title, source, price, currency, price_eur, seen_at, model_key in legacy_rows:
+        key = model_key or model_key_from_text(title or "")
+        if key and not model_key:
+            connection.execute("UPDATE listings SET model_key=? WHERE listing_id=?", (key, listing_id))
+        connection.execute(
+            "INSERT INTO price_history (listing_id, product_key, title, source, price, currency, price_eur, observed_at) "
+            "SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS "
+            "(SELECT 1 FROM price_history WHERE listing_id=?)",
+            (listing_id, key, title or "Legacy listing", source or "Legacy database",
+             price, currency, price_eur, seen_at or now, listing_id),
+        )
     ensure_shop_schema(connection)
     connection.commit()
 
@@ -303,9 +396,13 @@ def make_listing_id(entry: dict[str, Any], url: str, title: str) -> str:
 
 def extract_listing(entry: dict[str, Any], feed_cfg: dict[str, Any], config: dict[str, Any]) -> dict[str, Any] | None:
     title = clean_html(entry.get("title", "")).strip()
-    description = clean_html(entry.get("summary", ""))
-    if not description and entry.get("description"):
-        description = clean_html(entry.get("description", ""))
+    raw_description = entry.get("summary", "") or entry.get("description", "")
+    if not raw_description and entry.get("content"):
+        content_items = entry.get("content") or []
+        if content_items and isinstance(content_items[0], dict):
+            raw_description = content_items[0].get("value", "")
+    description = clean_html(raw_description)
+    photo_url = extract_image_url(raw_description, entry.get("media_content"))
     url = str(entry.get("link") or entry.get("id") or "")
     source = str(feed_cfg.get("name") or urlparse(url).netloc or "RSS")
     default_currency = feed_cfg.get("default_currency")
@@ -332,7 +429,8 @@ def extract_listing(entry: dict[str, Any], feed_cfg: dict[str, Any], config: dic
         "listing_id": listing_id, "title": title, "description": description[:1500],
         "source": source, "url": url, "price": price, "currency": currency,
         "price_eur": price_eur, "category": category, "tokens": tokens,
-        "published_at": published,
+        "published_at": published, "photo_url": photo_url,
+        "model_key": model_key_from_text(title),
     }
 
 def fetch_feed(feed_cfg: dict[str, Any]) -> tuple[list[dict[str, Any]], str | None]:
@@ -350,19 +448,59 @@ def fetch_feed(feed_cfg: dict[str, Any]) -> tuple[list[dict[str, Any]], str | No
         return [], f"HTTP error: {error}"
 
 def save_or_update(connection: sqlite3.Connection, listing: dict[str, Any]) -> bool:
-    cursor = connection.execute("""
-        INSERT OR IGNORE INTO listings
-        (listing_id, title, description, source, url, price, currency, price_eur,
-         category, tokens, published_at, seen_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    now = datetime.now(timezone.utc).isoformat()
+    existing = connection.execute(
+        "SELECT price, currency, model_key FROM listings WHERE listing_id = ?",
+        (listing["listing_id"],)
+    ).fetchone()
+    if existing is None:
+        connection.execute("""
+            INSERT OR IGNORE INTO listings
+            (listing_id, title, description, source, url, price, currency, price_eur,
+             category, tokens, published_at, seen_at, photo_url, model_key)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            listing["listing_id"], listing["title"], listing["description"], listing["source"],
+            listing["url"], listing["price"], listing["currency"], listing["price_eur"],
+            listing["category"], json_dumps(listing["tokens"]), listing["published_at"],
+            now, listing.get("photo_url"), listing.get("model_key") or model_key_from_text(listing["title"]),
+        ))
+        _record_price_observation(connection, listing, now)
+        connection.commit()
+        return True
+
+    old_price, old_currency, old_model_key = existing
+    new_model_key = listing.get("model_key") or old_model_key or model_key_from_text(listing["title"])
+    connection.execute("""
+        UPDATE listings SET title=?, description=?, source=?, url=?,
+          photo_url=COALESCE(photo_url, ?), model_key=COALESCE(model_key, ?)
+        WHERE listing_id=?
     """, (
-        listing["listing_id"], listing["title"], listing["description"], listing["source"],
-        listing["url"], listing["price"], listing["currency"], listing["price_eur"],
-        listing["category"], json_dumps(listing["tokens"]), listing["published_at"],
-        datetime.now(timezone.utc).isoformat(),
+        listing["title"], listing["description"], listing["source"], listing["url"],
+        listing.get("photo_url"), new_model_key, listing["listing_id"],
     ))
+    if old_price != listing["price"] or old_currency != listing["currency"]:
+        connection.execute(
+            "UPDATE listings SET price=?, currency=?, price_eur=? WHERE listing_id=?",
+            (listing["price"], listing["currency"], listing["price_eur"], listing["listing_id"]),
+        )
+        _record_price_observation(connection, listing, now)
     connection.commit()
-    return cursor.rowcount > 0
+    return False
+
+def _record_price_observation(connection: sqlite3.Connection, listing: dict[str, Any], now: str):
+    if listing.get("price_eur") is None:
+        return
+    connection.execute("""
+        INSERT INTO price_history
+        (listing_id, product_key, title, source, price, currency, price_eur, observed_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    """, (
+        listing["listing_id"], listing.get("model_key") or model_key_from_text(listing["title"]),
+        listing["title"], listing["source"], listing["price"], listing["currency"],
+        listing["price_eur"], now,
+    ))
+
 
 def json_dumps(value: Any) -> str:
     import json
@@ -372,7 +510,7 @@ def find_comparables(connection: sqlite3.Connection, listing: dict[str, Any],
                      days: int, min_similarity: float, limit: int = 150) -> list[dict[str, Any]]:
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     rows = connection.execute("""
-        SELECT listing_id, title, price_eur, tokens, source
+        SELECT listing_id, title, price_eur, tokens, source, model_key
         FROM listings
         WHERE category = ? AND price_eur IS NOT NULL AND seen_at >= ?
           AND listing_id != ?
@@ -385,18 +523,23 @@ def find_comparables(connection: sqlite3.Connection, listing: dict[str, Any],
             other_tokens = __import__("json").loads(row[3] or "[]")
         except Exception:
             other_tokens = []
-        sim = similarity(listing["tokens"], other_tokens)
-        if sim >= min_similarity and len(set(listing["tokens"]) & set(other_tokens)) >= 2:
+        exact_model = bool(listing.get("model_key")) and listing.get("model_key") == row[5]
+        sim = 0.96 if exact_model else similarity(listing["tokens"], other_tokens)
+        shared = len(set(listing["tokens"]) & set(other_tokens))
+        if exact_model or (sim >= min_similarity and shared >= 2):
             comparable.append({
-                "title": row[1], "price_eur": float(row[2]), "similarity": sim, "source": row[4]
+                "title": row[1], "price_eur": float(row[2]), "similarity": sim,
+                "source": row[4], "exact_model": exact_model
             })
     return comparable
 
-def condition_multiplier(text: str) -> float:
-    normalized = normalize_text(text)
+def condition_multiplier(text: str, vision_damage: str = '') -> float:
+    normalized = normalize_text(text + ' ' + str(vision_damage or ''))
     tokens = set(re.findall(r"[a-z0-9]+", normalized))
     if any(normalize_text(term) in normalized for term in BAD_CONDITION_TERMS):
         return 0.55
+    if any(normalize_text(term) in normalized for term in MINOR_VISUAL_TERMS):
+        return 0.82
     if any(normalize_text(term) in normalized for term in GOOD_CONDITION_TERMS):
         return 1.0
     return 0.88  # Missing condition details reduce confidence conservatively.
@@ -422,7 +565,15 @@ def evaluate_listing(connection: sqlite3.Connection, listing: dict[str, Any],
     discount = (median - listing["price_eur"]) / median * 100
     avg_similarity = statistics.mean(item["similarity"] for item in comparables)
     sample_confidence = min(1.0, len(comparables) / 8.0)
-    condition_factor = condition_multiplier(f"{listing['title']} {listing['description']}")
+    trusted_visual_risk = ""
+    if listing.get("vision_confidence") in {"medium", "high"}:
+        trusted_visual_risk = " ".join([
+            str(listing.get("vision_condition") or ""),
+            str(listing.get("vision_damage") or ""),
+        ])
+    condition_factor = condition_multiplier(
+        f"{listing['title']} {listing['description']}", trusted_visual_risk
+    )
     confidence = min(0.99, sample_confidence * avg_similarity * condition_factor)
     score = max(0, min(100, round(max(0, discount) * confidence * 1.7)))
     return {
@@ -470,11 +621,94 @@ def alert_message(listing: dict[str, Any], evaluation: dict[str, Any]) -> str:
         f'Porovnateľné ponuky: {evaluation["count"]}\n'
         f'Spoľahlivosť odhadu: {confidence_label}\n'
         f'Zdroj: {listing["source"]}\n'
-        f'{listing["url"]}\n\n'
-        f'Príklady porovnaní:\n{examples}\n\n'
+        f'{listing["url"]}\n'
+        + (f'Fotografia: {listing["photo_url"]}\n' if listing.get("photo_url") else '')
+        + (f'AI identifikácia: {listing.get("vision_brand_model")}\n' if listing.get("vision_brand_model") and listing.get("vision_brand_model") != "unknown" else '')
+        + (f'AI viditeľný stav: {listing.get("vision_condition")}\n' if listing.get("vision_condition") else '')
+        + (f'AI viditeľné poškodenie: {listing.get("vision_damage")}\n' if listing.get("vision_damage") and listing.get("vision_damage") != "[]" else '')
+        + (f'AI príslušenstvo: {listing.get("vision_accessories")}\n' if listing.get("vision_accessories") and listing.get("vision_accessories") != "[]" else '')
+        + (f'AI istota obrazu: {listing.get("vision_confidence")}\n' if listing.get("vision_confidence") else '')
+        + f'\nPríklady porovnaní:\n{examples}\n\n'
         'Poznámka: ide o porovnanie s cenami aktívnych inzerátov, nie potvrdenými predajnými cenami. '
         'Skontroluj presný model, stav a podmienky pred kúpou.'
     )
+
+def process_pending_vision(connection: sqlite3.Connection, settings: dict[str, Any]) -> dict[str, int]:
+    stats = {"analysed": 0, "failed": 0}
+    if not settings.get("vision_enabled", True):
+        LOG.info("Vision analysis disabled by config.")
+        return stats
+    ollama_url = os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434")
+    model = os.getenv("VISION_MODEL", "moondream:1.8b-v2-q2_K")
+    try:
+        tags_response = requests.get(ollama_url.rstrip("/") + "/api/tags", timeout=5)
+        tags_response.raise_for_status()
+        available_models = [item.get("name", "") for item in tags_response.json().get("models", [])]
+        if model not in available_models:
+            LOG.warning("Vision model %s is not loaded; skipping image queue without consuming retries.", model)
+            return stats
+    except Exception as error:
+        LOG.warning("Local vision service is unavailable; skipping image queue: %s", error)
+        return stats
+    max_images = int(settings.get("max_vision_analyses_per_run", 3))
+    allowed_hosts = settings.get("allowed_image_hosts") or ["bazos.sk", "bazos.cz"]
+    rows = connection.execute("""
+        SELECT listing_id, title, description, photo_url
+        FROM listings
+        WHERE photo_url IS NOT NULL AND vision_analyzed_at IS NULL
+          AND COALESCE(vision_attempts, 0) < 3 AND price_eur IS NOT NULL
+        ORDER BY seen_at DESC LIMIT ?
+    """, (max_images,)).fetchall()
+    if not rows:
+        LOG.info("Vision queue: no new priced listings with photos.")
+        return stats
+    for listing_id, title, description, photo_url in rows:
+        try:
+            result = analyze_image(
+                photo_url, title, description or "",
+                ollama_url=ollama_url, model=model, allowed_hosts=allowed_hosts,
+                timeout_seconds=int(settings.get("vision_timeout_seconds", 180)),
+            )
+            brand_model = result.get("brand_model_guess", "unknown")
+            title_key = model_key_from_text(title)
+            visual_confidence = result.get("visual_confidence", "low")
+            ai_key = (
+                model_key_from_text(brand_model)
+                if brand_model and brand_model != "unknown" and visual_confidence in {"medium", "high"}
+                else ""
+            )
+            chosen_key = ai_key or title_key
+            connection.execute("""
+                UPDATE listings SET model_key=?, vision_item_type=?, vision_brand_model=?,
+                  vision_condition=?, vision_damage=?, vision_accessories=?, vision_notes=?,
+                  vision_confidence=?, vision_model=?, vision_analyzed_at=?,
+                  vision_attempts=COALESCE(vision_attempts,0)+1
+                WHERE listing_id=?
+            """, (
+                chosen_key, result.get("item_type"), brand_model,
+                result.get("visible_condition"), json_dumps(result.get("visible_damage", [])),
+                json_dumps(result.get("visible_accessories", [])), result.get("notes"),
+                result.get("visual_confidence", "low"), result.get("model"),
+                datetime.now(timezone.utc).isoformat(), listing_id,
+            ))
+            connection.execute(
+                "UPDATE price_history SET product_key=? WHERE listing_id=?",
+                (chosen_key, listing_id),
+            )
+            connection.commit()
+            stats["analysed"] += 1
+            LOG.info("Vision analysed %s: %s / %s (confidence=%s)",
+                     listing_id[:10], result.get("item_type"), brand_model,
+                     result.get("visual_confidence"))
+        except Exception as error:
+            connection.execute(
+                "UPDATE listings SET vision_attempts=COALESCE(vision_attempts,0)+1 WHERE listing_id=?",
+                (listing_id,),
+            )
+            connection.commit()
+            stats["failed"] += 1
+            LOG.warning("Vision analysis failed for %s: %s", listing_id[:10], error)
+    return stats
 
 def run(config_path: str = "config.yml") -> int:
     config = load_config(config_path)
@@ -500,12 +734,17 @@ def run(config_path: str = "config.yml") -> int:
             if save_or_update(connection, listing):
                 total_new += 1
 
+    vision_stats = process_pending_vision(connection, settings)
+    LOG.info("Vision summary: analysed=%d failed=%d", vision_stats["analysed"], vision_stats["failed"])
+
     # Re-evaluate recent unalerted entries on every run. This allows old listings
     # to qualify later when enough comparable offers have accumulated in the DB.
     cutoff = (datetime.now(timezone.utc) - timedelta(days=int(settings.get("alert_listing_age_days", 21)))).isoformat()
     pending = connection.execute("""
         SELECT listing_id, title, description, source, url, price, currency,
-               price_eur, category, tokens, published_at
+               price_eur, category, tokens, published_at, photo_url, model_key,
+               vision_brand_model, vision_condition, vision_damage,
+               vision_accessories, vision_confidence
         FROM listings WHERE alerted_at IS NULL AND price_eur IS NOT NULL
           AND category != 'other' AND seen_at >= ?
         ORDER BY seen_at DESC LIMIT 500
@@ -518,6 +757,10 @@ def run(config_path: str = "config.yml") -> int:
             "source": row[3] or "RSS", "url": row[4] or "", "price": row[5],
             "currency": row[6], "price_eur": row[7], "category": row[8],
             "tokens": json.loads(row[9] or "[]"), "published_at": row[10] or "",
+            "photo_url": row[11], "model_key": row[12],
+            "vision_brand_model": row[13], "vision_condition": row[14],
+            "vision_damage": row[15], "vision_accessories": row[16],
+            "vision_confidence": row[17],
         }
         evaluation = evaluate_listing(connection, listing, settings)
         if not evaluation:

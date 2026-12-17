@@ -15,7 +15,7 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 35
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -26,10 +26,37 @@ jobs:
           python-version: "3.12"
           cache: "pip"
 
-      - name: Install dependencies
+      - name: Cache local vision model
+        uses: actions/cache@v5
+        with:
+          path: ~/.ollama/models
+          key: moondream-1.8b-q2-${{ runner.os }}-v1
+
+      - name: Install Python dependencies
         run: pip install -r requirements.txt
 
-      - name: Run parser tests
+      - name: Install Ollama
+        run: |
+          if ! command -v ollama >/dev/null 2>&1; then
+            curl -fsSL https://ollama.com/install.sh | sh
+          fi
+
+      - name: Start local vision model
+        continue-on-error: true
+        run: |
+          mkdir -p "$HOME/.ollama/models"
+          sudo systemctl stop ollama || true
+          OLLAMA_HOST=127.0.0.1:11434 OLLAMA_MODELS="$HOME/.ollama/models" nohup ollama serve > "$RUNNER_TEMP/ollama.log" 2>&1 &
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null; then
+              break
+            fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:11434/api/tags >/dev/null
+          OLLAMA_HOST=127.0.0.1:11434 OLLAMA_MODELS="$HOME/.ollama/models" ollama pull moondream:1.8b-v2-q2_K
+
+      - name: Run parser and database tests
         run: python -m unittest discover -s tests -v
 
       - name: Run Deal Hunter
@@ -37,11 +64,13 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           MAX_ALERTS_PER_RUN: "5"
+          OLLAMA_HOST: "http://127.0.0.1:11434"
+          VISION_MODEL: "moondream:1.8b-v2-q2_K"
         run: python app.py
 
-      - name: Save listing history
+      - name: Save listing and price history
         run: |
           git config user.name "deal-hunter-bot"
           git config user.email "actions@users.noreply.github.com"
           git add -f deals.sqlite3
-          git diff --cached --quiet || (git commit -m "Update deal history" && git push)
+          git diff --cached --quiet || (git commit -m "Update deal and price history" && git push)
