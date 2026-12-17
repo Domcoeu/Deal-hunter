@@ -1,39 +1,266 @@
-# Deal Hunter v3 configuration.
-# Bazoš provides RSS channels; these are the two country-level RSS endpoints.
-# Currency defaults are inferred from the country site only when the title has a bare ": 80" price.
+# Deal Hunter v4.1 – permitted public RSS and retail promotion sources
 feeds:
-  - name: "Bazoš Slovakia"
-    url: "https://www.bazos.sk/rss.php"
-    default_currency: "EUR"
-    enabled: true
-  - name: "Bazoš Czechia"
-    url: "https://www.bazos.cz/rss.php"
-    default_currency: "CZK"
-    enabled: true
-
-# Categories are broad on purpose; item-to-item similarity narrows comparisons.
+- name: Bazoš SK – všeobecné
+  url: https://www.bazos.sk/rss.php
+  default_currency: EUR
+  enabled: true
+- name: Bazoš SK – Foto
+  url: https://www.bazos.sk/rss.php?rub=fo
+  default_currency: EUR
+  enabled: true
+- name: Bazoš SK – Elektro
+  url: https://www.bazos.sk/rss.php?rub=el
+  default_currency: EUR
+  enabled: true
+- name: Bazoš SK – PC
+  url: https://www.bazos.sk/rss.php?rub=pc
+  default_currency: EUR
+  enabled: true
+- name: Bazoš SK – Mobily
+  url: https://www.bazos.sk/rss.php?rub=mo
+  default_currency: EUR
+  enabled: true
+- name: Bazoš SK – Šport
+  url: https://www.bazos.sk/rss.php?rub=sp
+  default_currency: EUR
+  enabled: true
+- name: Bazoš SK – Auto
+  url: https://www.bazos.sk/rss.php?rub=au
+  default_currency: EUR
+  enabled: true
+- name: Bazoš SK – Stroje
+  url: https://www.bazos.sk/rss.php?rub=st
+  default_currency: EUR
+  enabled: true
+- name: Bazoš CZ – všeobecné
+  url: https://www.bazos.cz/rss.php
+  default_currency: CZK
+  enabled: true
+- name: Bazoš CZ – Foto
+  url: https://www.bazos.cz/rss.php?rub=fo
+  default_currency: CZK
+  enabled: true
+- name: Bazoš CZ – Elektro
+  url: https://www.bazos.cz/rss.php?rub=el
+  default_currency: CZK
+  enabled: true
+- name: Bazoš CZ – PC
+  url: https://www.bazos.cz/rss.php?rub=pc
+  default_currency: CZK
+  enabled: true
+- name: Bazoš CZ – Mobily
+  url: https://www.bazos.cz/rss.php?rub=mo
+  default_currency: CZK
+  enabled: true
+- name: Bazoš CZ – Šport
+  url: https://www.bazos.cz/rss.php?rub=sp
+  default_currency: CZK
+  enabled: true
+- name: Bazoš CZ – Auto
+  url: https://www.bazos.cz/rss.php?rub=au
+  default_currency: CZK
+  enabled: true
+- name: Bazoš CZ – Stroje
+  url: https://www.bazos.cz/rss.php?rub=st
+  default_currency: CZK
+  enabled: true
 categories:
-  smartphones: ["iphone", "samsung galaxy", "xiaomi", "google pixel", "oneplus", "mobil", "mobilny telefon", "mobilní telefon"]
-  tablets: ["ipad", "tablet", "galaxy tab"]
-  laptops: ["notebook", "laptop", "thinkpad", "macbook", "zenbook", "elitebook"]
-  computers: ["pc zostava", "herný pc", "herni pc", "desktop", "graficka karta", "grafická karta", "rtx", "radeon"]
-  cameras: ["fotoaparat", "fotoaparát", "sony alpha", "canon eos", "nikon", "fujifilm", "gopro"]
-  lenses: ["objektiv", "objektív", "lens", "sigma art", "tamron"]
-  audio: ["sluchadla", "slúchadlá", "headphones", "airpods", "reproduktory", "amplifier", "zosilnovac", "zosilňovač"]
-  monitors: ["monitor", "displej"]
-  gaming: ["playstation", "ps5", "ps4", "xbox", "nintendo switch", "steam deck"]
-  power_tools: ["makita", "dewalt", "bosch professional", "aku vrtacka", "aku vŕtačka", "milwaukee"]
-  bicycles: ["bicykel", "kolo", "mtb", "gravel", "trek", "specialized", "cube"]
-  appliances: ["pracka", "pračka", "susicka", "sušička", "umývačka", "umyvacka", "chladnicka", "chladnička"]
-  car_parts: ["spojkova sada", "spojková sada", "turbo", "prevodovka", "alternator", "alternátor", "svetlo", "nárazník", "naraznik"]
-  instruments: ["gitara", "kytara", "synth", "keyboard", "klavesy", "klávesy", "bicie", "bicí"]
-  collectibles: ["lego", "pokemon", "pokémon", "retro", "vinyl", "mince", "známky", "znamky"]
-  sports_outdoor: ["lyze", "lyže", "snowboard", "bezecky", "běžecký", "stan", "camping", "fitness"]
-  premium_clothing: ["arcteryx", "arc'teryx", "patagonia", "stone island", "north face", "moncler", "cp company"]
+  smartphones:
+  - iphone
+  - samsung galaxy
+  - xiaomi
+  - google pixel
+  - oneplus
+  - mobil
+  - mobilny telefon
+  - mobilní telefon
+  tablets:
+  - ipad
+  - tablet
+  - galaxy tab
+  laptops:
+  - notebook
+  - laptop
+  - thinkpad
+  - macbook
+  - zenbook
+  - elitebook
+  computers:
+  - pc zostava
+  - herný pc
+  - herni pc
+  - desktop
+  - graficka karta
+  - grafická karta
+  - rtx
+  - radeon
+  cameras:
+  - fotoaparat
+  - fotoaparát
+  - sony alpha
+  - canon eos
+  - nikon
+  - fujifilm
+  - gopro
+  - camera
+  - mirrorless
+  - dslr
+  - digital camera
+  - fotak
+  lenses:
+  - objektiv
+  - objektív
+  - lens
+  - sigma art
+  - tamron
+  - telephoto
+  - wide angle
+  audio:
+  - sluchadla
+  - slúchadlá
+  - headphones
+  - airpods
+  - reproduktory
+  - amplifier
+  - zosilnovac
+  - zosilňovač
+  monitors:
+  - monitor
+  - displej
+  gaming:
+  - playstation
+  - ps5
+  - ps4
+  - xbox
+  - nintendo switch
+  - steam deck
+  power_tools:
+  - makita
+  - dewalt
+  - bosch professional
+  - aku vrtacka
+  - aku vŕtačka
+  - milwaukee
+  bicycles:
+  - bicykel
+  - kolo
+  - mtb
+  - gravel
+  - trek
+  - specialized
+  - cube
+  appliances:
+  - pracka
+  - pračka
+  - susicka
+  - sušička
+  - umývačka
+  - umyvacka
+  - chladnicka
+  - chladnička
+  car_parts:
+  - spojkova sada
+  - spojková sada
+  - turbo
+  - prevodovka
+  - alternator
+  - alternátor
+  - svetlo
+  - nárazník
+  - naraznik
+  instruments:
+  - gitara
+  - kytara
+  - synth
+  - keyboard
+  - klavesy
+  - klávesy
+  - bicie
+  - bicí
+  collectibles:
+  - lego
+  - pokemon
+  - pokémon
+  - retro
+  - vinyl
+  - mince
+  - známky
+  - znamky
+  sports_outdoor:
+  - lyze
+  - lyže
+  - snowboard
+  - bezecky
+  - běžecký
+  - stan
+  - camping
+  - fitness
+  premium_clothing:
+  - arcteryx
+  - arc'teryx
+  - patagonia
+  - stone island
+  - north face
+  - moncler
+  - cp company
+  televisions:
+  - televizor
+  - televízor
+  - tv
+  - oled
+  - qled
+  - smart tv
+  - television
+  - televize
+  wearables:
+  - apple watch
+  - galaxy watch
+  - smartwatch
+  - smart hodinky
+  - garmin fenix
+  - fitbit
+  - hodinky
+  networking:
+  - router
+  - wifi router
+  - mesh wifi
+  - mikrotik
+  - ubiquiti
+  - switch
+  - access point
+  storage:
+  - ssd
+  - nvme
+  - hdd
+  - harddisk
+  - hard disk
+  - externy disk
+  - externý disk
+  - micro sd
+  printers:
+  - tlaciaren
+  - tlačiareň
+  - printer
+  - laser printer
+  - 3d printer
+  - 3d tlaciaren
+  drones:
+  - dji mini
+  - dji mavic
+  - dron
+  - drone
+  - fpv
+  computer_components:
+  - ryzen
+  - intel core
+  - geforce rtx
+  - radeon rx
+  - ram ddr
+  - motherboard
+  - zakladna doska
+  - základná doska
   other: []
-
 settings:
-  # CZK conversion is a rough fallback. Change it occasionally or replace with a live FX source later.
   czk_per_eur: 25.0
   comparison_window_days: 90
   alert_listing_age_days: 21
@@ -45,28 +272,37 @@ settings:
   shop_min_discount_percent: 15
   shop_min_price_eur: 15
   shop_max_alerts_per_run: 5
-
-  # Local image AI (runs on GitHub runner; no paid AI API key needed).
   vision_enabled: true
-  max_vision_analyses_per_run: 3
-  vision_timeout_seconds: 180
-  allowed_image_hosts: ["bazos.sk", "bazos.cz"]
-
-
-# Public promotion landing pages. Fetched once per scheduled run (about every 3 hours).
-# Only public pages are read; no login, API scraping, CAPTCHA or anti-bot bypass.
-# The parser prefers Schema.org Product/Offer data and uses conservative HTML card fallback.
+  max_vision_analyses_per_run: 2
+  vision_timeout_seconds: 300
+  vision_http_retries: 2
+  vision_fallback_model: qwen3.5:2b
+  allowed_image_hosts:
+  - bazos.sk
+  - bazos.cz
+  catalog_window_days: 120
+  catalog_min_samples: 2
+  data_retention_days: 180
+  vision_max_attempts_per_listing: 4
+  feed_delay_seconds: 0.75
 shop_pages:
-  - name: "Alza SK — Cenové bomby"
-    url: "https://www.alza.sk/vypredaj-akcia-zlava/e0.html"
-    currency: "EUR"
-    enabled: true
-  - name: "NAY SK — Naj zľavy"
-    url: "https://www.nay.sk/nay-zlavy-2"
-    currency: "EUR"
-    enabled: true
-  - name: "Planeo CZ — Akce"
-    url: "https://www.planeo.cz/akce"
-    currency: "CZK"
-    enabled: true
-
+- name: Planeo SK – Akcie
+  url: https://www.planeo.sk/akcie
+  currency: EUR
+  enabled: true
+- name: Planeo CZ – Akce
+  url: https://www.planeo.cz/akce
+  currency: CZK
+  enabled: true
+- name: T.S. Bohemia CZ – slevové kupóny
+  url: https://www.tsbohemia.cz/akce/tsb/slevove-kupony
+  currency: CZK
+  enabled: true
+- name: Alza SK – pozastavené po 403
+  url: https://www.alza.sk/vypredaj-akcia-zlava/e0.html
+  currency: EUR
+  enabled: false
+- name: NAY SK – pozastavené po timeout
+  url: https://www.nay.sk/nay-zlavy-2
+  currency: EUR
+  enabled: false

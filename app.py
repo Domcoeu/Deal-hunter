@@ -19,9 +19,10 @@ import requests
 import yaml
 from shop_watch import ensure_shop_schema, process_shop_pages
 from vision import analyze_image, extract_image_url
+from product_identity import product_key_from_title
 
 DB_PATH = os.getenv("DEAL_HUNTER_DB", "deals.sqlite3")
-USER_AGENT = "DealHunter/3.0 (RSS reader; contact: repository owner)"
+USER_AGENT = "DealHunter/4.1 (public RSS reader; contact: repository owner)"
 LOG = logging.getLogger("deal_hunter")
 
 STOPWORDS = {
@@ -121,37 +122,9 @@ def classify(text: str, category_config: dict[str, list[str]]) -> str:
     return "other"
 
 def model_key_from_text(value: str) -> str:
-    """Create a cautious normalized product/model key for price-history grouping."""
-    tokens = tokenize_product(value)
-    brands = {
-        "sony", "canon", "nikon", "fujifilm", "fuji", "apple", "iphone",
-        "samsung", "xiaomi", "oneplus", "google", "pixel", "gopro", "garmin",
-        "dji", "lenovo", "thinkpad", "dell", "hp", "asus", "acer", "msi",
-        "nintendo", "playstation", "xbox", "makita", "dewalt", "bosch",
-        "milwaukee", "dyson", "karcher", "philips", "lg", "logitech", "bose",
-    }
-    # Canonicalize common brand aliases so title and photo guesses can match.
-    if "apple" in tokens or "iphone" in tokens:
-        brand = "apple"
-        start = tokens.index("apple") if "apple" in tokens else tokens.index("iphone")
-    elif "fuji" in tokens or "fujifilm" in tokens:
-        brand = "fujifilm"
-        start = tokens.index("fuji") if "fuji" in tokens else tokens.index("fujifilm")
-    else:
-        brand = ""
-        start = -1
-        for index, token in enumerate(tokens):
-            if token in brands:
-                brand, start = token, index
-                break
-    if start >= 0:
-        tail = tokens[start + 1:]
-        model_codes = [token for token in tail if any(char.isdigit() for char in token)]
-        # Model numbers are stronger identifiers than family words such as "Alpha" or "EOS".
-        if model_codes:
-            return brand + "_" + "_".join(model_codes[:3])
-        return "_".join([brand] + tail[:4])
-    return "_".join(tokens[:4]) if len(tokens) >= 2 else ""
+    """Canonical product/variant key shared with retailer offer parsing."""
+    return product_key_from_title(value)
+
 
 
 def similarity(tokens_a: list[str], tokens_b: list[str]) -> float:
@@ -205,12 +178,15 @@ def ensure_database(connection: sqlite3.Connection, config: dict[str, Any] | Non
             model_key TEXT,
             vision_item_type TEXT,
             vision_brand_model TEXT,
+            vision_identification_basis TEXT,
+            vision_title_consistency TEXT,
             vision_condition TEXT,
             vision_damage TEXT,
             vision_accessories TEXT,
             vision_notes TEXT,
             vision_confidence TEXT,
             vision_model TEXT,
+            vision_attempted_model TEXT,
             vision_analyzed_at TEXT,
             vision_attempts INTEGER DEFAULT 0
         )
@@ -239,12 +215,15 @@ def ensure_database(connection: sqlite3.Connection, config: dict[str, Any] | Non
         "model_key": "TEXT",
         "vision_item_type": "TEXT",
         "vision_brand_model": "TEXT",
+        "vision_identification_basis": "TEXT",
+        "vision_title_consistency": "TEXT",
         "vision_condition": "TEXT",
         "vision_damage": "TEXT",
         "vision_accessories": "TEXT",
         "vision_notes": "TEXT",
         "vision_confidence": "TEXT",
         "vision_model": "TEXT",
+        "vision_attempted_model": "TEXT",
         "vision_analyzed_at": "TEXT",
         "vision_attempts": "INTEGER DEFAULT 0",
     }
@@ -365,11 +344,67 @@ def ensure_database(connection: sqlite3.Connection, config: dict[str, Any] | Non
             price REAL,
             currency TEXT,
             price_eur REAL,
+            category TEXT,
             observed_at TEXT NOT NULL
         )
     """)
+    price_history_columns = {
+        row[1] for row in connection.execute("PRAGMA table_info(price_history)").fetchall()
+    }
+    if "category" not in price_history_columns:
+        connection.execute("ALTER TABLE price_history ADD COLUMN category TEXT")
     connection.execute("CREATE INDEX IF NOT EXISTS idx_price_history_product ON price_history(product_key, observed_at)")
     connection.execute("CREATE INDEX IF NOT EXISTS idx_price_history_listing ON price_history(listing_id, observed_at)")
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS product_catalog (
+            product_key TEXT PRIMARY KEY,
+            category TEXT,
+            representative_title TEXT,
+            sample_count INTEGER NOT NULL,
+            median_price_eur REAL NOT NULL,
+            min_price_eur REAL NOT NULL,
+            max_price_eur REAL NOT NULL,
+            last_seen TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+    """)
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_product_catalog_category ON product_catalog(category, sample_count)")
+
+    # Re-normalize product keys created by older versions using the current shared identity rules.
+    canonical_rows = connection.execute("""
+        SELECT listing_id, title, model_key, vision_brand_model,
+               vision_identification_basis, vision_confidence
+        FROM listings
+    """).fetchall()
+    for listing_id, title, current_key, vision_model, vision_basis, vision_confidence in canonical_rows:
+        title_key = model_key_from_text(title or "")
+        visual_key = ""
+        if (
+            vision_model and vision_model != "unknown"
+            and vision_basis in {"visible_label", "visible_logo_and_design"}
+            and vision_confidence in {"medium", "high"}
+        ):
+            visual_key = model_key_from_text(vision_model)
+        canonical_key = visual_key or title_key or current_key
+        if canonical_key and canonical_key != current_key:
+            connection.execute(
+                "UPDATE listings SET model_key=? WHERE listing_id=?",
+                (canonical_key, listing_id),
+            )
+            connection.execute(
+                "UPDATE price_history SET product_key=? WHERE listing_id=?",
+                (canonical_key, listing_id),
+            )
+
+    # Backfill categories for history created by older releases.
+    connection.execute("""
+        UPDATE price_history
+        SET category = (
+            SELECT listings.category FROM listings
+            WHERE listings.listing_id = price_history.listing_id
+        )
+        WHERE category IS NULL
+    """)
 
     # Backfill normalized model keys and initial price observations from the existing database.
     legacy_rows = connection.execute(
@@ -381,14 +416,80 @@ def ensure_database(connection: sqlite3.Connection, config: dict[str, Any] | Non
         if key and not model_key:
             connection.execute("UPDATE listings SET model_key=? WHERE listing_id=?", (key, listing_id))
         connection.execute(
-            "INSERT INTO price_history (listing_id, product_key, title, source, price, currency, price_eur, observed_at) "
-            "SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS "
+            "INSERT INTO price_history (listing_id, product_key, title, source, price, currency, price_eur, category, observed_at) "
+            "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS "
             "(SELECT 1 FROM price_history WHERE listing_id=?)",
             (listing_id, key, title or "Legacy listing", source or "Legacy database",
-             price, currency, price_eur, seen_at or now, listing_id),
+             price, currency, price_eur,
+             connection.execute("SELECT category FROM listings WHERE listing_id=?", (listing_id,)).fetchone()[0],
+             seen_at or now, listing_id),
         )
     ensure_shop_schema(connection)
     connection.commit()
+
+def refresh_product_catalog(connection: sqlite3.Connection, settings: dict[str, Any]) -> int:
+    """Aggregate the latest known asking prices per offer/model across all configured sources."""
+    days = int(settings.get("catalog_window_days", 180))
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    rows = connection.execute("""
+        SELECT h.listing_id, h.product_key, h.category, h.title, h.price_eur,
+               h.source, h.observed_at
+        FROM price_history h
+        JOIN (
+            SELECT listing_id, MAX(observed_at) AS latest_observation
+            FROM price_history
+            WHERE observed_at >= ? AND price_eur IS NOT NULL AND price_eur > 0
+            GROUP BY listing_id
+        ) latest
+          ON latest.listing_id=h.listing_id
+         AND latest.latest_observation=h.observed_at
+        WHERE h.product_key IS NOT NULL AND h.product_key != ''
+          AND h.price_eur IS NOT NULL AND h.price_eur > 0
+          AND h.category IS NOT NULL AND h.category != 'other'
+    """, (cutoff,)).fetchall()
+
+    grouped: dict[str, list[tuple[str, str, float, str]]] = {}
+    for listing_id, key, category, title, price, source, observed_at in rows:
+        grouped.setdefault(key, []).append((category, title, float(price), observed_at or ""))
+
+    now = datetime.now(timezone.utc).isoformat()
+    min_samples = int(settings.get("catalog_min_samples", 2))
+    updated = 0
+    for key, items in grouped.items():
+        prices = sorted(item[2] for item in items)
+        if len(prices) < min_samples:
+            continue
+        latest = max(items, key=lambda item: item[3])
+        connection.execute("""
+            INSERT INTO product_catalog
+            (product_key, category, representative_title, sample_count,
+             median_price_eur, min_price_eur, max_price_eur, last_seen, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(product_key) DO UPDATE SET
+              category=excluded.category,
+              representative_title=excluded.representative_title,
+              sample_count=excluded.sample_count,
+              median_price_eur=excluded.median_price_eur,
+              min_price_eur=excluded.min_price_eur,
+              max_price_eur=excluded.max_price_eur,
+              last_seen=excluded.last_seen,
+              updated_at=excluded.updated_at
+        """, (
+            key, latest[0], latest[1], len(prices), float(statistics.median(prices)),
+            min(prices), max(prices), latest[3], now,
+        ))
+        updated += 1
+
+    active_keys = set(grouped)
+    existing_keys = connection.execute("SELECT product_key FROM product_catalog").fetchall()
+    for (key,) in existing_keys:
+        if key not in active_keys or len(grouped.get(key, [])) < min_samples:
+            connection.execute("DELETE FROM product_catalog WHERE product_key=?", (key,))
+    connection.commit()
+    LOG.info("Unified product price catalog refreshed: %d model groups", updated)
+    return updated
+
+
 
 def make_listing_id(entry: dict[str, Any], url: str, title: str) -> str:
     identity = str(entry.get("id") or entry.get("guid") or url or title)
@@ -433,19 +534,38 @@ def extract_listing(entry: dict[str, Any], feed_cfg: dict[str, Any], config: dic
         "model_key": model_key_from_text(title),
     }
 
-def fetch_feed(feed_cfg: dict[str, Any]) -> tuple[list[dict[str, Any]], str | None]:
+def fetch_feed(feed_cfg: dict[str, Any], attempts: int = 2) -> tuple[list[dict[str, Any]], str | None]:
+    """Fetch an explicitly configured RSS feed with polite retry only for transient failures."""
     url = feed_cfg.get("url")
     if not url:
         return [], "missing URL"
-    try:
-        response = requests.get(url, timeout=30, headers={"User-Agent": USER_AGENT})
-        response.raise_for_status()
-        parsed = feedparser.parse(response.content)
-        if parsed.bozo and not parsed.entries:
-            return [], f"RSS parse error: {parsed.bozo_exception}"
-        return list(parsed.entries), None
-    except requests.RequestException as error:
-        return [], f"HTTP error: {error}"
+    last_error = None
+    for attempt in range(attempts + 1):
+        try:
+            response = requests.get(url, timeout=30, headers={"User-Agent": USER_AGENT})
+            if response.status_code in (401, 403, 404, 410):
+                response.raise_for_status()
+            if response.status_code in (408, 425, 429, 500, 502, 503, 504):
+                response.raise_for_status()
+            response.raise_for_status()
+            parsed = feedparser.parse(response.content)
+            if parsed.bozo and not parsed.entries:
+                return [], f"RSS parse error: {parsed.bozo_exception}"
+            return list(parsed.entries), None
+        except requests.HTTPError as error:
+            status = error.response.status_code if error.response is not None else None
+            if status not in (408, 425, 429, 500, 502, 503, 504) or attempt >= attempts:
+                return [], f"HTTP error: {error}"
+            last_error = error
+        except requests.RequestException as error:
+            if attempt >= attempts:
+                return [], f"HTTP error: {error}"
+            last_error = error
+        delay = min(8, 2 ** (attempt + 1))
+        LOG.warning("Temporary RSS fetch error for %s; retrying in %ds", url, delay)
+        time.sleep(delay)
+    return [], f"RSS fetch failed: {last_error}"
+
 
 def save_or_update(connection: sqlite3.Connection, listing: dict[str, Any]) -> bool:
     now = datetime.now(timezone.utc).isoformat()
@@ -493,12 +613,12 @@ def _record_price_observation(connection: sqlite3.Connection, listing: dict[str,
         return
     connection.execute("""
         INSERT INTO price_history
-        (listing_id, product_key, title, source, price, currency, price_eur, observed_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        (listing_id, product_key, title, source, price, currency, price_eur, category, observed_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (
         listing["listing_id"], listing.get("model_key") or model_key_from_text(listing["title"]),
         listing["title"], listing["source"], listing["price"], listing["currency"],
-        listing["price_eur"], now,
+        listing["price_eur"], listing.get("category", "other"), now,
     ))
 
 
@@ -507,31 +627,41 @@ def json_dumps(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 def find_comparables(connection: sqlite3.Connection, listing: dict[str, Any],
-                     days: int, min_similarity: float, limit: int = 150) -> list[dict[str, Any]]:
+                     days: int, min_similarity: float, limit: int = 300) -> list[dict[str, Any]]:
+    """Compare with the latest known price per listing from all permitted sources."""
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     rows = connection.execute("""
-        SELECT listing_id, title, price_eur, tokens, source, model_key
-        FROM listings
-        WHERE category = ? AND price_eur IS NOT NULL AND seen_at >= ?
-          AND listing_id != ?
-        ORDER BY seen_at DESC LIMIT ?
-    """, (listing["category"], cutoff, listing["listing_id"], limit)).fetchall()
+        SELECT h.listing_id, h.title, h.price_eur, h.product_key, h.source, h.category
+        FROM price_history h
+        JOIN (
+            SELECT listing_id, MAX(observed_at) AS latest_observation
+            FROM price_history
+            WHERE observed_at >= ? AND price_eur IS NOT NULL AND price_eur > 0
+            GROUP BY listing_id
+        ) latest
+          ON latest.listing_id = h.listing_id
+         AND latest.latest_observation = h.observed_at
+        WHERE h.price_eur IS NOT NULL AND h.price_eur > 0
+          AND (h.category = ? OR h.category IS NULL)
+          AND h.listing_id != ?
+        ORDER BY h.observed_at DESC LIMIT ?
+    """, (cutoff, listing["category"], listing["listing_id"], limit)).fetchall()
 
     comparable = []
+    listing_key = listing.get("model_key") or model_key_from_text(listing["title"])
     for row in rows:
-        try:
-            other_tokens = __import__("json").loads(row[3] or "[]")
-        except Exception:
-            other_tokens = []
-        exact_model = bool(listing.get("model_key")) and listing.get("model_key") == row[5]
-        sim = 0.96 if exact_model else similarity(listing["tokens"], other_tokens)
+        other_key = row[3] or ""
+        exact_model = bool(listing_key) and listing_key == other_key
+        other_tokens = tokenize_product(row[1] or "")
+        sim = 0.98 if exact_model else similarity(listing["tokens"], other_tokens)
         shared = len(set(listing["tokens"]) & set(other_tokens))
         if exact_model or (sim >= min_similarity and shared >= 2):
             comparable.append({
                 "title": row[1], "price_eur": float(row[2]), "similarity": sim,
-                "source": row[4], "exact_model": exact_model
+                "source": row[4], "exact_model": exact_model,
             })
     return comparable
+
 
 def condition_multiplier(text: str, vision_damage: str = '') -> float:
     normalized = normalize_text(text + ' ' + str(vision_damage or ''))
@@ -623,7 +753,8 @@ def alert_message(listing: dict[str, Any], evaluation: dict[str, Any]) -> str:
         f'Zdroj: {listing["source"]}\n'
         f'{listing["url"]}\n'
         + (f'Fotografia: {listing["photo_url"]}\n' if listing.get("photo_url") else '')
-        + (f'AI identifikácia: {listing.get("vision_brand_model")}\n' if listing.get("vision_brand_model") and listing.get("vision_brand_model") != "unknown" else '')
+        + (f'AI identifikácia: {listing.get("vision_brand_model")} ({listing.get("vision_identification_basis")})\n' if listing.get("vision_brand_model") and listing.get("vision_brand_model") != "unknown" else '')
+        + (f'Zhoda názvu a fotografie: {listing.get("vision_title_consistency")}\n' if listing.get("vision_title_consistency") else '')
         + (f'AI viditeľný stav: {listing.get("vision_condition")}\n' if listing.get("vision_condition") else '')
         + (f'AI viditeľné poškodenie: {listing.get("vision_damage")}\n' if listing.get("vision_damage") and listing.get("vision_damage") != "[]" else '')
         + (f'AI príslušenstvo: {listing.get("vision_accessories")}\n' if listing.get("vision_accessories") and listing.get("vision_accessories") != "[]" else '')
@@ -634,93 +765,186 @@ def alert_message(listing: dict[str, Any], evaluation: dict[str, Any]) -> str:
     )
 
 def process_pending_vision(connection: sqlite3.Connection, settings: dict[str, Any]) -> dict[str, int]:
-    stats = {"analysed": 0, "failed": 0}
+    stats = {"analysed": 0, "failed": 0, "fallback_used": 0}
     if not settings.get("vision_enabled", True):
         LOG.info("Vision analysis disabled by config.")
         return stats
+
     ollama_url = os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434")
-    model = os.getenv("VISION_MODEL", "moondream:1.8b-v2-q2_K")
+    primary_model = os.getenv("VISION_MODEL", "qwen3.5:4b")
+    fallback_model = str(settings.get("vision_fallback_model", "qwen3.5:2b"))
     try:
         tags_response = requests.get(ollama_url.rstrip("/") + "/api/tags", timeout=5)
         tags_response.raise_for_status()
         available_models = [item.get("name", "") for item in tags_response.json().get("models", [])]
-        if model not in available_models:
-            LOG.warning("Vision model %s is not loaded; skipping image queue without consuming retries.", model)
-            return stats
     except Exception as error:
         LOG.warning("Local vision service is unavailable; skipping image queue: %s", error)
         return stats
-    max_images = int(settings.get("max_vision_analyses_per_run", 3))
-    allowed_hosts = settings.get("allowed_image_hosts") or ["bazos.sk", "bazos.cz"]
-    rows = connection.execute("""
-        SELECT listing_id, title, description, photo_url
-        FROM listings
-        WHERE photo_url IS NOT NULL AND vision_analyzed_at IS NULL
-          AND COALESCE(vision_attempts, 0) < 3 AND price_eur IS NOT NULL
-        ORDER BY seen_at DESC LIMIT ?
-    """, (max_images,)).fetchall()
-    if not rows:
-        LOG.info("Vision queue: no new priced listings with photos.")
+
+    model_order = [model for model in (primary_model, fallback_model) if model in available_models]
+    if not model_order:
+        LOG.warning("No configured vision model is loaded. Expected %s or %s.", primary_model, fallback_model)
         return stats
-    for listing_id, title, description, photo_url in rows:
-        try:
-            result = analyze_image(
-                photo_url, title, description or "",
-                ollama_url=ollama_url, model=model, allowed_hosts=allowed_hosts,
-                timeout_seconds=int(settings.get("vision_timeout_seconds", 180)),
-            )
-            brand_model = result.get("brand_model_guess", "unknown")
-            title_key = model_key_from_text(title)
-            visual_confidence = result.get("visual_confidence", "low")
-            ai_key = (
-                model_key_from_text(brand_model)
-                if brand_model and brand_model != "unknown" and visual_confidence in {"medium", "high"}
-                else ""
-            )
-            chosen_key = ai_key or title_key
-            connection.execute("""
-                UPDATE listings SET model_key=?, vision_item_type=?, vision_brand_model=?,
-                  vision_condition=?, vision_damage=?, vision_accessories=?, vision_notes=?,
-                  vision_confidence=?, vision_model=?, vision_analyzed_at=?,
-                  vision_attempts=COALESCE(vision_attempts,0)+1
-                WHERE listing_id=?
-            """, (
-                chosen_key, result.get("item_type"), brand_model,
-                result.get("visible_condition"), json_dumps(result.get("visible_damage", [])),
-                json_dumps(result.get("visible_accessories", [])), result.get("notes"),
-                result.get("visual_confidence", "low"), result.get("model"),
-                datetime.now(timezone.utc).isoformat(), listing_id,
-            ))
+
+    max_images = int(settings.get("max_vision_analyses_per_run", 2))
+    max_total_attempts = int(settings.get("vision_max_attempts_per_listing", 4))
+    allowed_hosts = settings.get("allowed_image_hosts") or ["bazos.sk", "bazos.cz"]
+
+    rows = connection.execute("""
+        SELECT listing_id, title, description, photo_url, category, vision_model,
+               vision_attempted_model, COALESCE(vision_attempts, 0)
+        FROM listings
+        WHERE photo_url IS NOT NULL AND price_eur IS NOT NULL
+          AND COALESCE(vision_model, '') NOT IN (?, ?)
+        ORDER BY seen_at DESC LIMIT ?
+    """, (primary_model, fallback_model, max_images * 10)).fetchall()
+
+    candidates = [row for row in rows if int(row[7] or 0) < max_total_attempts][:max_images]
+    if not candidates:
+        LOG.info("Vision queue: no new priced listings with photos for configured models.")
+        return stats
+
+    LOG.info("Vision queue: %d candidate photos; available models=%s", len(candidates), ", ".join(model_order))
+    for listing_id, title, description, photo_url, old_category, old_model, attempted_model, attempts in candidates:
+        succeeded = False
+        # Reset old Moondream-era attempt counts once when moving to the Qwen model family.
+        if old_model and old_model not in model_order and attempted_model is None:
+            attempts = 0
             connection.execute(
-                "UPDATE price_history SET product_key=? WHERE listing_id=?",
-                (chosen_key, listing_id),
-            )
-            connection.commit()
-            stats["analysed"] += 1
-            LOG.info("Vision analysed %s: %s / %s (confidence=%s)",
-                     listing_id[:10], result.get("item_type"), brand_model,
-                     result.get("visual_confidence"))
-        except Exception as error:
-            connection.execute(
-                "UPDATE listings SET vision_attempts=COALESCE(vision_attempts,0)+1 WHERE listing_id=?",
+                "UPDATE listings SET vision_attempts=0 WHERE listing_id=?",
                 (listing_id,),
             )
             connection.commit()
+        # First attempt: primary, then fallback. On later runs, try the other model first.
+        ordered_models = list(model_order)
+        if attempted_model in ordered_models:
+            ordered_models = [m for m in ordered_models if m != attempted_model] + [attempted_model]
+
+        for model in ordered_models:
+            if attempts >= max_total_attempts:
+                break
+            connection.execute(
+                "UPDATE listings SET vision_attempted_model=? WHERE listing_id=?",
+                (model, listing_id),
+            )
+            connection.commit()
+            try:
+                result = analyze_image(
+                    photo_url, title, description or "",
+                    ollama_url=ollama_url, model=model, allowed_hosts=allowed_hosts,
+                    timeout_seconds=int(settings.get("vision_timeout_seconds", 300)),
+                    max_retries=int(settings.get("vision_http_retries", 2)),
+                )
+                attempts += 1
+                brand_model = result.get("brand_model_guess", "unknown")
+                title_key = model_key_from_text(title)
+                visual_confidence = result.get("visual_confidence", "low")
+                identification_basis = result.get("identification_basis", "unknown")
+                ai_key = (
+                    model_key_from_text(brand_model)
+                    if brand_model and brand_model != "unknown"
+                    and visual_confidence in {"medium", "high"}
+                    and identification_basis in {"visible_label", "visible_logo_and_design"}
+                    else ""
+                )
+                chosen_key = ai_key or title_key
+                inferred_category = classify(
+                    f"{title} {description or ''} {result.get('item_type', '')} {brand_model}",
+                    settings.get("categories", {}),
+                )
+                chosen_category = inferred_category if inferred_category != "other" else old_category
+
+                connection.execute("""
+                    UPDATE listings SET model_key=?, category=?, vision_item_type=?, vision_brand_model=?,
+                      vision_identification_basis=?, vision_title_consistency=?,
+                      vision_condition=?, vision_damage=?, vision_accessories=?, vision_notes=?,
+                      vision_confidence=?, vision_model=?, vision_attempted_model=?,
+                      vision_analyzed_at=?, vision_attempts=?
+                    WHERE listing_id=?
+                """, (
+                    chosen_key, chosen_category, result.get("item_type"), brand_model,
+                    result.get("identification_basis"), result.get("title_consistency"),
+                    result.get("visible_condition"), json_dumps(result.get("visible_damage", [])),
+                    json_dumps(result.get("visible_accessories", [])), result.get("notes"),
+                    visual_confidence, model, model,
+                    datetime.now(timezone.utc).isoformat(), attempts, listing_id,
+                ))
+                connection.execute(
+                    "UPDATE price_history SET product_key=?, category=? WHERE listing_id=?",
+                    (chosen_key, chosen_category, listing_id),
+                )
+                connection.commit()
+                stats["analysed"] += 1
+                if model != primary_model:
+                    stats["fallback_used"] += 1
+                LOG.info(
+                    "Vision analysed %s: item=%s model=%s basis=%s title_consistency=%s "
+                    "condition=%s confidence=%s engine=%s",
+                    listing_id[:10], result.get("item_type"), brand_model,
+                    identification_basis, result.get("title_consistency"),
+                    result.get("visible_condition"), visual_confidence, model,
+                )
+                succeeded = True
+                break
+            except Exception as error:
+                attempts += 1
+                connection.execute(
+                    "UPDATE listings SET vision_attempted_model=?, vision_attempts=? WHERE listing_id=?",
+                    (model, attempts, listing_id),
+                )
+                connection.commit()
+                LOG.warning("Vision model %s failed for %s (attempt %d/%d): %s",
+                            model, listing_id[:10], attempts, max_total_attempts, error)
+
+        if not succeeded:
             stats["failed"] += 1
-            LOG.warning("Vision analysis failed for %s: %s", listing_id[:10], error)
+
     return stats
+
+
+def refresh_exchange_rate(settings: dict[str, Any]) -> tuple[float, str]:
+    """Get the current ECB reference rate (CZK per EUR); keep configured fallback on failure."""
+    fallback = float(settings.get("czk_per_eur", 25.0))
+    endpoints = [
+        "https://api.frankfurter.dev/v2/rate/eur/czk?providers=ecb",
+        "https://api.frankfurter.dev/v2/rate/eur/czk",
+    ]
+    for endpoint in endpoints:
+        try:
+            response = requests.get(endpoint, timeout=8, headers={"User-Agent": USER_AGENT})
+            response.raise_for_status()
+            payload = response.json()
+            rate = float(payload.get("rate"))
+            if not (10.0 < rate < 40.0):
+                raise ValueError(f"Unreasonable EUR/CZK rate: {rate}")
+            settings["czk_per_eur"] = rate
+            rate_date = str(payload.get("date") or "unknown date")
+            LOG.info("EUR/CZK reference rate refreshed: 1 EUR = %.4f CZK (date=%s, source=Frankfurter/ECB)",
+                     rate, rate_date)
+            return rate, rate_date
+        except Exception as error:
+            LOG.warning("Could not refresh EUR/CZK rate from %s: %s", endpoint, error)
+    LOG.warning("Using configured fallback EUR/CZK rate: %.4f", fallback)
+    return fallback, "configured fallback"
 
 def run(config_path: str = "config.yml") -> int:
     config = load_config(config_path)
     feeds = [f for f in config["feeds"] if f.get("enabled", True)]
     settings = config["settings"]
+    refresh_exchange_rate(settings)
     connection = sqlite3.connect(DB_PATH)
     ensure_database(connection, config)
     total_new, scanned, alerts = 0, 0, 0
     feed_failures = []
 
+    feed_delay = float(settings.get("feed_delay_seconds", 0.75))
+    last_feed_host = None
     for feed_cfg in feeds:
+        feed_host = urlparse(feed_cfg.get("url", "")).netloc
+        if feed_host and feed_host == last_feed_host and feed_delay > 0:
+            time.sleep(min(feed_delay, 5.0))
         entries, error = fetch_feed(feed_cfg)
+        last_feed_host = feed_host
         if error:
             feed_failures.append(f'{feed_cfg.get("name", "RSS")}: {error}')
             LOG.warning("%s", feed_failures[-1])
@@ -734,8 +958,20 @@ def run(config_path: str = "config.yml") -> int:
             if save_or_update(connection, listing):
                 total_new += 1
 
-    vision_stats = process_pending_vision(connection, settings)
-    LOG.info("Vision summary: analysed=%d failed=%d", vision_stats["analysed"], vision_stats["failed"])
+    vision_stats = process_pending_vision(connection, {**settings, 'categories': config['categories']})
+    LOG.info(
+        "Vision summary: analysed=%d failed=%d fallback_used=%d",
+        vision_stats["analysed"], vision_stats["failed"], vision_stats["fallback_used"]
+    )
+    catalog_groups = refresh_product_catalog(connection, settings)
+    retention_days = int(settings.get("data_retention_days", 180))
+    retention_cutoff = (datetime.now(timezone.utc) - timedelta(days=retention_days)).isoformat()
+    connection.execute("DELETE FROM price_history WHERE observed_at < ?", (retention_cutoff,))
+    connection.execute("DELETE FROM shop_price_history WHERE observed_at < ?", (retention_cutoff,))
+    connection.execute("DELETE FROM listings WHERE seen_at < ?", (retention_cutoff,))
+    connection.execute("DELETE FROM shop_offers WHERE last_seen < ?", (retention_cutoff,))
+    connection.commit()
+    LOG.info("Product catalogue active model groups=%d; retention=%d days", catalog_groups, retention_days)
 
     # Re-evaluate recent unalerted entries on every run. This allows old listings
     # to qualify later when enough comparable offers have accumulated in the DB.
@@ -743,8 +979,8 @@ def run(config_path: str = "config.yml") -> int:
     pending = connection.execute("""
         SELECT listing_id, title, description, source, url, price, currency,
                price_eur, category, tokens, published_at, photo_url, model_key,
-               vision_brand_model, vision_condition, vision_damage,
-               vision_accessories, vision_confidence
+               vision_brand_model, vision_identification_basis, vision_title_consistency,
+               vision_condition, vision_damage, vision_accessories, vision_confidence
         FROM listings WHERE alerted_at IS NULL AND price_eur IS NOT NULL
           AND category != 'other' AND seen_at >= ?
         ORDER BY seen_at DESC LIMIT 500
@@ -758,9 +994,10 @@ def run(config_path: str = "config.yml") -> int:
             "currency": row[6], "price_eur": row[7], "category": row[8],
             "tokens": json.loads(row[9] or "[]"), "published_at": row[10] or "",
             "photo_url": row[11], "model_key": row[12],
-            "vision_brand_model": row[13], "vision_condition": row[14],
-            "vision_damage": row[15], "vision_accessories": row[16],
-            "vision_confidence": row[17],
+            "vision_brand_model": row[13], "vision_identification_basis": row[14],
+            "vision_title_consistency": row[15], "vision_condition": row[16],
+            "vision_damage": row[17], "vision_accessories": row[18],
+            "vision_confidence": row[19],
         }
         evaluation = evaluate_listing(connection, listing, settings)
         if not evaluation:
@@ -788,10 +1025,10 @@ def run(config_path: str = "config.yml") -> int:
     connection.close()
     LOG.info(
         "Run summary: RSS listings=%d, newly stored=%d, resale alerts=%d; "
-        "shop pages=%d, shop offers parsed=%d, shop alerts=%d, shop errors=%d",
+        "shop pages=%d, shop offers parsed=%d, shop alerts=%d, shop errors=%d, robots skipped=%d",
         scanned, total_new, alerts, shop_stats.get("pages", 0),
         shop_stats.get("offers", 0), shop_stats.get("alerts", 0),
-        shop_stats.get("errors", 0)
+        shop_stats.get("errors", 0), shop_stats.get("robots_skipped", 0)
     )
     if not feeds:
         LOG.warning("No enabled RSS feeds are configured.")

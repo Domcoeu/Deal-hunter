@@ -15,7 +15,8 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 50
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -24,39 +25,63 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-          cache: "pip"
+          cache: pip
 
-      - name: Cache local vision model
-        uses: actions/cache@v5
+      - name: Cache Qwen vision models
+        uses: actions/cache@v6
         with:
           path: ~/.ollama/models
-          key: moondream-1.8b-q2-${{ runner.os }}-v1
+          key: qwen35-vision-models-${{ runner.os }}-v1
 
       - name: Install Python dependencies
         run: pip install -r requirements.txt
 
       - name: Install Ollama
+        continue-on-error: true
         run: |
           if ! command -v ollama >/dev/null 2>&1; then
             curl -fsSL https://ollama.com/install.sh | sh
           fi
 
-      - name: Start local vision model
+      - name: Start Ollama and download vision models
         continue-on-error: true
         run: |
           mkdir -p "$HOME/.ollama/models"
           sudo systemctl stop ollama || true
-          OLLAMA_HOST=127.0.0.1:11434 OLLAMA_MODELS="$HOME/.ollama/models" nohup ollama serve > "$RUNNER_TEMP/ollama.log" 2>&1 &
+
+          OLLAMA_HOST=127.0.0.1:11434 \
+          OLLAMA_MODELS="$HOME/.ollama/models" \
+          OLLAMA_KEEP_ALIVE=10m \
+          OLLAMA_MAX_LOADED_MODELS=1 \
+          OLLAMA_NUM_PARALLEL=1 \
+          nohup ollama serve > "$RUNNER_TEMP/ollama.log" 2>&1 &
+
           for i in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null; then
               break
             fi
             sleep 2
           done
-          curl -fsS http://127.0.0.1:11434/api/tags >/dev/null
-          OLLAMA_HOST=127.0.0.1:11434 OLLAMA_MODELS="$HOME/.ollama/models" ollama pull moondream:1.8b-v2-q2_K
 
-      - name: Run parser and database tests
+          if ! curl -fsS http://127.0.0.1:11434/api/tags >/dev/null; then
+            echo "::warning::Ollama did not start. RSS and shop scanning will continue without visual AI."
+            exit 0
+          fi
+
+          export OLLAMA_HOST=127.0.0.1:11434
+          export OLLAMA_MODELS="$HOME/.ollama/models"
+
+          ollama pull qwen3.5:4b || echo "::warning::Primary model qwen3.5:4b could not be downloaded."
+          ollama pull qwen3.5:2b || echo "::warning::Fallback model qwen3.5:2b could not be downloaded."
+
+      - name: Verify vision models
+        continue-on-error: true
+        run: |
+          echo "Available local vision models:"
+          curl -fsS http://127.0.0.1:11434/api/tags || true
+          OLLAMA_HOST=127.0.0.1:11434 ollama list || true
+
+      - name: Run parser, database and AI tests
         run: python -m unittest discover -s tests -v
 
       - name: Run Deal Hunter
@@ -65,10 +90,10 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           MAX_ALERTS_PER_RUN: "5"
           OLLAMA_HOST: "http://127.0.0.1:11434"
-          VISION_MODEL: "moondream:1.8b-v2-q2_K"
+          VISION_MODEL: "qwen3.5:4b"
         run: python app.py
 
-      - name: Save listing and price history
+      - name: Save listing, visual and price history
         run: |
           git config user.name "deal-hunter-bot"
           git config user.email "actions@users.noreply.github.com"

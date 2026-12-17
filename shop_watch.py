@@ -4,15 +4,19 @@ import hashlib
 import json
 import logging
 import re
+import unicodedata
 from datetime import datetime, timezone
 from urllib.parse import urljoin, urlparse
+from urllib.robotparser import RobotFileParser
+import time
 
 import requests
 from bs4 import BeautifulSoup
+from product_identity import product_key_from_title
 
 LOG = logging.getLogger("deal_hunter.shopwatch")
 HEADERS = {
-    "User-Agent": "DealHunter/3.1 (polite public promotion-page monitor)",
+    "User-Agent": "DealHunter/4.1 (polite public promotion-page monitor)",
     "Accept": "text/html,application/xhtml+xml,application/ld+json;q=0.9,*/*;q=0.7",
 }
 
@@ -43,6 +47,21 @@ def ensure_shop_schema(connection):
         )
     """)
     connection.execute("CREATE INDEX IF NOT EXISTS idx_shop_pending ON shop_offers(pending, alerted)")
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS shop_price_history (
+            history_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            offer_id TEXT NOT NULL,
+            store TEXT NOT NULL,
+            title TEXT NOT NULL,
+            current_price REAL,
+            currency TEXT,
+            reference_price REAL,
+            discount_percent REAL,
+            observed_at TEXT NOT NULL,
+            source_page TEXT
+        )
+    """)
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_shop_price_history_offer ON shop_price_history(offer_id, observed_at)")
     connection.commit()
 
 def _iter_jsonld(value):
@@ -212,20 +231,20 @@ def _product_cards(soup, page_cfg):
 
 def _campaign_cards(soup, page_cfg):
     offers = []
+    seen_urls = set()
+
+    # Product/campaign links whose own text already names the discount.
     for anchor in soup.find_all("a", href=True):
         title = re.sub(r"\s+", " ", anchor.get_text(" ", strip=True)).strip()
         if len(title) < 12 or len(title) > 240:
             continue
-        lower = title.lower()
-        if not any(word in lower for word in PROMO_WORDS) and not _discount_percent(title):
+        discount = _discount_percent(title)
+        if discount is None:
             continue
         url = _absolute_link(anchor.get("href"), page_cfg["url"])
         if not url or url == page_cfg["url"]:
             continue
         if urlparse(url).netloc != urlparse(page_cfg["url"]).netloc:
-            continue
-        discount = _discount_percent(title)
-        if discount is None:
             continue
         offers.append({
             "store": page_cfg["name"], "title": title, "url": url,
@@ -233,13 +252,43 @@ def _campaign_cards(soup, page_cfg):
             "reference_price": None, "discount_percent": discount,
             "kind": "campaign", "source_page": page_cfg["url"],
         })
+        seen_urls.add(url)
+
+    # Some retailers put the discount in a heading and the target URL on a
+    # separate "show products" link inside the same promo card.
+    for heading in soup.find_all(re.compile(r"^h[1-6]$", re.I)):
+        container = heading.parent
+        for _ in range(2):
+            if container is None:
+                break
+            block_text = re.sub(r"\s+", " ", container.get_text(" ", strip=True)).strip()
+            if 12 <= len(block_text) <= 900:
+                discount = _discount_percent(block_text)
+                if discount is not None:
+                    anchor = container.find("a", href=True)
+                    if anchor is None and container.parent is not None:
+                        anchor = container.parent.find("a", href=True)
+                    if anchor is not None:
+                        url = _absolute_link(anchor.get("href"), page_cfg["url"])
+                        if url and url not in seen_urls and urlparse(url).netloc == urlparse(page_cfg["url"]).netloc:
+                            offers.append({
+                                "store": page_cfg["name"], "title": block_text[:240], "url": url,
+                                "currency": page_cfg.get("currency"), "current_price": None,
+                                "reference_price": None, "discount_percent": discount,
+                                "kind": "campaign", "source_page": page_cfg["url"],
+                            })
+                            seen_urls.add(url)
+                            break
+            container = container.parent
+
     return offers
 
 def parse_shop_page(html_text, page_cfg):
     soup = BeautifulSoup(html_text, "html.parser")
     offers = _jsonld_offers(soup, page_cfg)
-    if not offers:
-        offers = _product_cards(soup, page_cfg)
+    # Some pages expose only part of their products in JSON-LD; combine both
+    # documented product representations and deduplicate by canonical page URL.
+    offers.extend(_product_cards(soup, page_cfg))
     offers.extend(_campaign_cards(soup, page_cfg))
     unique = {}
     for offer in offers:
@@ -272,18 +321,95 @@ def _message(offer, drop):
         'Over aktuálnu dostupnosť, dopravu a podmienky zľavy priamo v obchode.'
     )
 
+def robots_permission(page_url: str, cache: dict[str, tuple[bool, float, str]]) -> tuple[bool, float, str]:
+    """Check robots.txt before reading a retailer landing page; fail closed on uncertain errors."""
+    parsed = urlparse(page_url)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    if origin in cache:
+        return cache[origin]
+    robots_url = origin + "/robots.txt"
+    parser = RobotFileParser()
+    parser.set_url(robots_url)
+    try:
+        response = requests.get(robots_url, timeout=12, headers=HEADERS)
+        if response.status_code in (404, 410):
+            result = (True, 0.0, f"robots.txt HTTP {response.status_code}; no rules published")
+        elif response.status_code == 200:
+            parser.parse(response.text.splitlines())
+            allowed = parser.can_fetch(HEADERS["User-Agent"], page_url)
+            delay = parser.crawl_delay(HEADERS["User-Agent"]) or parser.crawl_delay("*") or 0
+            result = (bool(allowed), float(delay), "robots.txt permits path" if allowed else "robots.txt disallows path")
+        else:
+            result = (False, 0.0, f"robots.txt HTTP {response.status_code}; skipped conservatively")
+    except requests.RequestException as error:
+        result = (False, 0.0, f"robots.txt unavailable: {error}")
+    cache[origin] = result
+    return result
+
+def get_public_page(url: str, timeout: int = 25, attempts: int = 2):
+    """Polite GET with limited retries for transient errors; never bypasses 403/robots."""
+    last_error = None
+    for attempt in range(attempts + 1):
+        try:
+            response = requests.get(url, timeout=timeout, headers=HEADERS)
+            if response.status_code in (403, 401, 404, 410):
+                response.raise_for_status()
+            if response.status_code in (408, 425, 429, 500, 502, 503, 504):
+                response.raise_for_status()
+            response.raise_for_status()
+            return response
+        except requests.HTTPError as error:
+            status = error.response.status_code if error.response is not None else None
+            if status not in (408, 425, 429, 500, 502, 503, 504) or attempt >= attempts:
+                raise
+            last_error = error
+        except requests.RequestException as error:
+            last_error = error
+            if attempt >= attempts:
+                raise
+        delay = min(12, 2 ** (attempt + 1))
+        LOG.warning("Temporary shop-page fetch error for %s; retrying in %ds", url, delay)
+        time.sleep(delay)
+    if last_error:
+        raise last_error
+    raise RuntimeError(f"Unable to fetch public page: {url}")
+
+def _normalise_product_text(value: str) -> str:
+    value = unicodedata.normalize("NFKD", str(value or "").lower())
+    return "".join(ch for ch in value if not unicodedata.combining(ch))
+
+def _shop_product_key(title: str) -> str:
+    return product_key_from_title(title)
+
+
+def _shop_category(title: str, categories: dict) -> str:
+    normal_title = _normalise_product_text(title)
+    for category, keywords in (categories or {}).items():
+        if category == "other":
+            continue
+        if any(_normalise_product_text(word) in normal_title for word in (keywords or [])):
+            return category
+    return "other"
+
 def process_shop_pages(config, connection, telegram_send):
     pages = [p for p in (config.get("shop_pages") or []) if p.get("enabled", True)]
     settings = config.get("settings") or {}
     min_discount = float(settings.get("shop_min_discount_percent", 15))
     min_price = float(settings.get("shop_min_price_eur", 15))
     max_alerts = int(settings.get("shop_max_alerts_per_run", 5))
-    stats = {"pages": 0, "offers": 0, "alerts": 0, "errors": 0}
+    stats = {"pages": 0, "offers": 0, "alerts": 0, "errors": 0, "robots_skipped": 0}
+    robots_cache: dict[str, tuple[bool, float, str]] = {}
     for page_cfg in pages:
         stats["pages"] += 1
         try:
-            response = requests.get(page_cfg["url"], timeout=25, headers=HEADERS)
-            response.raise_for_status()
+            permitted, crawl_delay, robots_note = robots_permission(page_cfg["url"], robots_cache)
+            if not permitted:
+                stats["robots_skipped"] += 1
+                LOG.warning("Shop page %s skipped: %s", page_cfg.get("name"), robots_note)
+                continue
+            if crawl_delay > 0:
+                time.sleep(min(crawl_delay, 10.0))
+            response = get_public_page(page_cfg["url"], timeout=25, attempts=2)
             offers = parse_shop_page(response.text, page_cfg)
             stats["offers"] += len(offers)
             LOG.info("Shop page %s: parsed %d offers", page_cfg["name"], len(offers))
@@ -342,6 +468,47 @@ def process_shop_pages(config, connection, telegram_send):
                         offer.get("reference_price"), offer.get("discount_percent"), offer["kind"],
                         now, offer.get("current_price"), pending, alerted_state, offer["source_page"], oid,
                     ))
+
+                price_changed = old is None or (
+                    offer.get("current_price") is not None and
+                    (old[0] is None or float(old[0]) != float(offer["current_price"]))
+                )
+                if price_changed and offer.get("current_price") is not None:
+                    connection.execute("""
+                        INSERT INTO shop_price_history
+                        (offer_id, store, title, current_price, currency, reference_price,
+                         discount_percent, observed_at, source_page)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        oid, offer["store"], offer["title"], offer["current_price"],
+                        offer.get("currency"), offer.get("reference_price"),
+                        offer.get("discount_percent"), now, offer["source_page"],
+                    ))
+
+                    # Also put shop asking prices into the shared price database so
+                    # Bazoš listings can be compared with matching retailer products.
+                    table_exists = connection.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='price_history'"
+                    ).fetchone()
+                    if table_exists:
+                        product_key = _shop_product_key(offer["title"])
+                        category = _shop_category(offer["title"], config.get("categories", {}))
+                        currency = offer.get("currency")
+                        price_eur = float(offer["current_price"])
+                        if currency == "CZK":
+                            price_eur = price_eur / float(settings.get("czk_per_eur", 25.0))
+                        elif currency != "EUR":
+                            price_eur = None
+                        if product_key and price_eur is not None:
+                            connection.execute("""
+                                INSERT INTO price_history
+                                (listing_id, product_key, title, source, price, currency,
+                                 price_eur, category, observed_at)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """, (
+                                "shop:" + oid, product_key, offer["title"], offer["store"],
+                                offer["current_price"], currency, price_eur, category, now,
+                            ))
                 connection.commit()
         except requests.RequestException as error:
             stats["errors"] += 1
