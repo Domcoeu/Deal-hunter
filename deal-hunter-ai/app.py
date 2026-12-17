@@ -110,7 +110,7 @@ def main():
     with open(CONFIG_PATH, "r", encoding="utf-8") as f:
         config = yaml.safe_load(f) or {}
     categories = config.get("categories", {})
-    feeds = config.get("feeds")
+    feeds = config.get("feeds") or []
     conn = sqlite3.connect(DB_PATH)
     init_db(conn)
     candidates = []
