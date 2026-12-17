@@ -9,35 +9,74 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: deal-hunter-scan
+  cancel-in-progress: false
+
 jobs:
   scan:
     runs-on: ubuntu-latest
+    timeout-minutes: 35
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+          cache: pip
 
-      - name: Install dependencies
+      - name: Cache local vision model
+        uses: actions/cache@v6
+        with:
+          path: ~/.ollama/models
+          key: moondream-1.8b-q2-${{ runner.os }}-v1
+
+      - name: Install Python dependencies
         run: pip install -r requirements.txt
 
-      - name: Test Telegram connection
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      - name: Install Ollama
         run: |
-          python -c "import os,requests; r=requests.post('https://api.telegram.org/bot'+os.environ['TELEGRAM_BOT_TOKEN']+'/sendMessage',data={'chat_id':os.environ['TELEGRAM_CHAT_ID'],'text':'Deal Hunter v2 is online!'},timeout=20); r.raise_for_status()"
+          curl -fsSL https://ollama.com/install.sh | sh
 
-      - name: Run deal hunter
+      - name: Start local vision model
+        run: |
+          sudo systemctl stop ollama || true
+          OLLAMA_HOST=127.0.0.1:11434 OLLAMA_MODELS="$HOME/.ollama/models" nohup ollama serve > "$RUNNER_TEMP/ollama.log" 2>&1 &
+
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null; then
+              break
+            fi
+            sleep 2
+          done
+
+          curl -fsS http://127.0.0.1:11434/api/tags >/dev/null
+
+          OLLAMA_HOST=127.0.0.1:11434 OLLAMA_MODELS="$HOME/.ollama/models" ollama pull moondream:1.8b-v2-q2_K
+
+      - name: Verify vision model
+        run: |
+          curl -fsS http://127.0.0.1:11434/api/tags
+          OLLAMA_HOST=127.0.0.1:11434 ollama list
+
+      - name: Run parser and database tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Run Deal Hunter
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          MAX_ALERTS_PER_RUN: "10"
+          MAX_ALERTS_PER_RUN: "5"
+          OLLAMA_HOST: "http://127.0.0.1:11434"
+          VISION_MODEL: "moondream:1.8b-v2-q2_K"
         run: python app.py
 
-      - name: Save listing history
+      - name: Save listing and price history
         run: |
           git config user.name "deal-hunter-bot"
           git config user.email "actions@users.noreply.github.com"
           git add -f deals.sqlite3
-          git diff --cached --quiet || (git commit -m "Update deal history" && git push)
+          git diff --cached --quiet || (git commit -m "Update deal and price history" && git push)
