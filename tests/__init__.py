@@ -1,1 +1,1 @@
-# Deal Hunter automated tests package
+"""Deal Hunter automated tests."""
